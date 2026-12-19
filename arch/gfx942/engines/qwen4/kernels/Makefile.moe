@@ -1,0 +1,30 @@
+# Makefile.moe - gfx950 qwen4 MoE group (make -f Makefile.moe [moe-verify])
+ROOT := ../../../../..
+NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx942/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
+NASM ?= nasm
+OBJDUMP ?= /usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin/llvm-objdump
+BUILD := build
+INC := $(ROOT)/toolchain/isa/cdna3_gfx942.inc moe_common.inc c4_extra_moe.inc
+MOE_KERNELS := k_moe_q4k k_moe_q5k k_moe_q6k k_moe_iq4xs \
+	k_moe_gu_q4k k_moe_gu_q5k k_moe_gu_iq4xs k_moe_dn_q5k k_moe_dn_q6k \
+	k_moe_gu_q4k_b128 k_moe_gu_q5k_b128 k_moe_gu_iq4xs_b128 \
+	k_moe_dn_q5k_b128 k_moe_dn_q6k_b128
+MOE_BINS := $(patsubst %,$(BUILD)/%.bin,$(MOE_KERNELS))
+
+.PHONY: moe moe-verify
+moe: $(MOE_BINS) $(BUILD)/k_quant_q8_1.bin
+
+# reference for the b128 GU Q8_1 byte check in test/moe/moe_test.py
+$(BUILD)/k_quant_q8_1.bin: k_quant_q8_1.asm $(ROOT)/toolchain/isa/cdna3_gfx942.inc
+	@mkdir -p $(BUILD)
+	$(NASM) $(NASM_INC) -f bin -Wall -Werror -I$(ROOT)/ -o $@ $<
+
+$(MOE_BINS): $(BUILD)/%.bin: %.asm $(INC)
+	@mkdir -p $(BUILD)
+	$(NASM) $(NASM_INC) -f bin -Wall -Werror -o $@ $<
+
+moe-verify: $(MOE_BINS)
+	@for k in $(MOE_KERNELS); do \
+		printf "%-24s %6d B  " $$k $$(stat -c %s $(BUILD)/$$k.bin); \
+		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx942 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+	done

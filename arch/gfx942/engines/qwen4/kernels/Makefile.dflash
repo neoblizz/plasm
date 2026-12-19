@@ -1,0 +1,26 @@
+# Makefile.dflash - gfx950 qwen4 DFlash2 drafter kernels (make -f Makefile.dflash [all|verify])
+# Tests: test/dflash/{df_test,attn_test,lmhead_test,select_test}.py (ktest).
+ROOT := ../../../../..
+NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx942/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
+NASM ?= nasm
+OBJDUMP ?= /usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin/llvm-objdump
+BUILD := build/dflash
+DF_KERNELS := k_df_gemv_q8_b8 k_df_norm k_df_conv0 k_df_attn k_df_kv_ring k_df_select \
+	k_df_lmhead_q4_0_b7 k_df_topk16 k_df_topk16_merge k_df_tapcopy k_quant_q8_1 k_swiglu
+DF_BINS := $(patsubst %,$(BUILD)/%.bin,$(DF_KERNELS))
+DF_INC := $(ROOT)/toolchain/isa/cdna3_gfx942.inc q8_1_wave64_misc.inc df_rope.inc
+
+.PHONY: all verify
+all: $(DF_BINS)
+
+$(BUILD)/%.bin: %.asm $(DF_INC)
+	@mkdir -p $(BUILD)
+	$(NASM) $(NASM_INC) -f bin -Wall -Werror -I$(ROOT)/ -o $@ $<
+
+verify: $(DF_BINS)
+	@for k in $(DF_KERNELS); do \
+		printf '%-24s %6s B  ' $$k $$(stat -c %s $(BUILD)/$$k.bin); \
+		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx942 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+	done
+	@python3 $(ROOT)/arch/gfx942/tests/qwen4/gemv/reasm_check.py $(DF_BINS) | tail -n 12
+	@python3 $(ROOT)/arch/gfx942/tests/qwen4/gemv/dot_haz_check.py $(BUILD)/k_df_gemv_q8_b8.bin $(BUILD)/k_df_lmhead_q4_0_b7.bin

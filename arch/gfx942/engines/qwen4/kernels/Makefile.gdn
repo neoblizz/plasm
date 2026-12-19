@@ -1,0 +1,28 @@
+# arch/gfx942/engines/qwen4/kernels/Makefile.gdn - gdn group kernels (gfx950)
+# make -f Makefile.gdn [verify OBJDUMP=<llvm-objdump>]
+ROOT := ../../../../..
+NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx942/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
+NASM ?= nasm
+BUILD := build
+OBJDUMP ?= /usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin/llvm-objdump
+GDN_KERNELS := k_conv4_silu k_conv4_silu_b4 k_conv4_silu_b6 \
+               k_delta128 k_delta128_b4 k_delta128_b6 k_delta128_b4_fast \
+               k_gdn_norm_gate_q8 k_qk_norm_rope k_gqa_gate k_gqa_gate_fast k_gdn_conv_delta_b4
+GDN_INC := $(ROOT)/toolchain/isa/cdna3_gfx942.inc gdn_common.inc gdn_conv4_bn_body.inc gdn_delta128_bn_body.inc c4_extra_attn.inc
+GDN_BINS := $(patsubst %,$(BUILD)/%.bin,$(GDN_KERNELS))
+
+.PHONY: all verify clean
+all: $(GDN_BINS)
+
+$(BUILD)/k_%.bin: k_%.asm $(GDN_INC)
+	@mkdir -p $(BUILD)
+	$(NASM) $(NASM_INC) -f bin -Wall -Werror -o $@ $<
+
+verify: $(GDN_BINS)
+	@for k in $(GDN_KERNELS); do \
+		printf "%-22s %6d B  " $$k $$(stat -c %s $(BUILD)/$$k.bin); \
+		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx942 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+	done
+
+clean:
+	rm -f $(GDN_BINS)
