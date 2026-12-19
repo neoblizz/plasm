@@ -1,7 +1,7 @@
 ; ============================================================================
 ; arch/gfx942/engines/glm53_744b/glm53_main.asm
-; Zero-libc Static ELF64 CDNA4 (gfx950) Host Harness for GLM-5.3 744B
-; Embeds all 10 verified CDNA4 kernels (+4096B exec guard padding) and
+; Zero-libc Static ELF64 CDNA3 (gfx942) Host Harness for GLM-5.3 744B
+; Embeds all 10 verified CDNA3 kernels (+4096B exec guard padding) and
 ; provides KFD initialization, kernel loading, and smoke verification.
 ; ============================================================================
 bits 64
@@ -18,9 +18,9 @@ extern kfd_fini
 global _start
 
 section .rodata
-msg_banner:  db '[GLM53-GFX950] GLM-5.3 744B CDNA4 (gfx950) Static ELF64 Engine Ready (10 kernels)',10,0
-msg_init_ok: db '[GLM53-GFX950] KFD initialized and 10 CDNA4 kernels loaded (+4096B exec guard)',10,0
-msg_no_kfd:  db '[GLM53-GFX950] KFD init skipped/unavailable on this host',10,0
+msg_banner:  db '[GLM53-GFX942] GLM-5.3 744B CDNA3 (gfx942) Static ELF64 Engine Ready (10 kernels)',10,0
+msg_init_ok: db '[GLM53-GFX942] KFD initialized and 10 CDNA3 kernels loaded (+4096B exec guard)',10,0
+msg_no_kfd:  db '[GLM53-GFX942] KFD init skipped/unavailable on this host',10,0
 
 %macro EMBED_BIN 2
 align 16

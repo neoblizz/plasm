@@ -27,7 +27,7 @@ ALL_BINS := $(patsubst %,$(BUILD)/%.bin,$(GLM_KERNELS))
 
 .PHONY: all bins verify-isa clean
 
-all: $(ALL_BINS) $(BUILD)/glm53_flash_gfx950_kfd
+all: $(ALL_BINS) $(BUILD)/glm53_flash_gfx942_kfd
 
 bins: $(ALL_BINS)
 
@@ -40,13 +40,13 @@ $(BUILD)/k_glm_%.bin: kernels/k_glm_%.asm glm950_common.inc $(ROOT)/toolchain/is
 $(BUILD)/kfd.o: $(ROOT)/arch/gfx942/runtime/kfd.asm $(ROOT)/arch/gfx942/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx942/runtime -f elf64 $< -o $@
 
-$(BUILD)/safetensors_glm53_950.o: safetensors_glm53_950.asm glm53_consts.inc $(ROOT)/arch/gfx942/runtime/kfd_consts.inc | $(BUILD)
+$(BUILD)/safetensors_glm53_942.o: safetensors_glm53_942.asm glm53_consts.inc $(ROOT)/arch/gfx942/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx942/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/glm53_main_950.o: glm53_main_950.asm glm53_consts.inc $(ROOT)/arch/gfx942/runtime/kfd_consts.inc $(ALL_BINS) | $(BUILD)
+$(BUILD)/glm53_main_942.o: glm53_main_942.asm glm53_consts.inc $(ROOT)/arch/gfx942/runtime/kfd_consts.inc $(ALL_BINS) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx942/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/glm53_flash_gfx950_kfd: $(BUILD)/glm53_main_950.o $(BUILD)/safetensors_glm53_950.o $(BUILD)/kfd.o
+$(BUILD)/glm53_flash_gfx942_kfd: $(BUILD)/glm53_main_942.o $(BUILD)/safetensors_glm53_942.o $(BUILD)/kfd.o
 	ld -static -nostdlib -o $@ $^
 	@! readelf -lW $@ | grep -q INTERP && echo "STATIC_ELF_OK: $@"
 

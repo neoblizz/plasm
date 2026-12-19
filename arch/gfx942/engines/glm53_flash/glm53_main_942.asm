@@ -1,6 +1,6 @@
 ; ============================================================================
-; arch/gfx942/engines/glm53_flash/glm53_main_950.asm
-; Zero-libc Static ELF64 1x gfx950 (CDNA4) Runner for GLM-5.3-Flash
+; arch/gfx942/engines/glm53_flash/glm53_main_942.asm
+; Zero-libc Static ELF64 1x gfx942 (CDNA3) Runner for GLM-5.3-Flash
 ; ============================================================================
 bits 64
 default rel
@@ -50,19 +50,19 @@ extern g_glm_vram_total
 global _start
 
 section .rodata
-msg_banner:     db '[GLM53-950] GLM-5.3-Flash Quark-MXFP4 1x gfx950 CDNA4 (Zero-Libc Static ELF64)',10,0
-msg_init_ok:    db '[GLM53-950] KFD + 18 CDNA4 kernels initialized',10,0
-msg_init_err:   db '[GLM53-950] ERR: kfd_init failed',10,0
-msg_load_err:   db '[GLM53-950] ERR: glm53_load_model failed',10,0
-msg_load_ok:    db '[GLM53-950] All 62 shards loaded! weights_MiB=',0
-msg_run_hdr:    db '[GLM53-950] RUN ',0
+msg_banner:     db '[GLM53-942] GLM-5.3-Flash Quark-MXFP4 1x gfx942 CDNA3 (Zero-Libc Static ELF64)',10,0
+msg_init_ok:    db '[GLM53-942] KFD + 18 CDNA3 kernels initialized',10,0
+msg_init_err:   db '[GLM53-942] ERR: kfd_init failed',10,0
+msg_load_err:   db '[GLM53-942] ERR: glm53_load_model failed',10,0
+msg_load_ok:    db '[GLM53-942] All 62 shards loaded! weights_MiB=',0
+msg_run_hdr:    db '[GLM53-942] RUN ',0
 msg_tok_pfx:    db 'TOK ',0
 msg_sp:         db ' ',0
 msg_nl:         db 10,0
 msg_done_1:     db 'DONE run=',0
 msg_done_2:     db ' gen=',0
 msg_done_3:     db ' ms=',0
-msg_sync_err:   db '[GLM53-950] ERR: GPU sync timeout',10,0
+msg_sync_err:   db '[GLM53-942] ERR: GPU sync timeout',10,0
 
 def_model_dir:  db '/data/glm-5.3-flash',0
 arg_model:      db '--model',0
@@ -313,50 +313,50 @@ load_kernels:
 alloc_scratch:
     push    rbx
     lea     rbx, [g_st]
-    %macro AV950 2
+    %macro AV942 2
         mov     rdi, (%2)
         mov     esi, KFD_ALLOC_VRAM_PUBLIC
         call    kfd_alloc
         mov     [rbx + Glm53GpuState.%1], rax
     %endmacro
-    AV950 streams,       (4 * 4096 * 4)
-    AV950 hc_norm,       (16384 * 4)
-    AV950 hc_proj,       4096
-    AV950 hc_pre,        4096
-    AV950 hc_post,       4096
-    AV950 hc_comb,       4096
-    AV950 x_col,         (4096 * 4)
-    AV950 x_norm,        (4096 * 4)
-    AV950 blk_out,       (4096 * 4)
-    AV950 kda_q,         (8192 * 4)
-    AV950 kda_k,         (8192 * 4)
-    AV950 kda_v,         (8192 * 4)
-    AV950 kda_fa,        4096
-    AV950 kda_g,         (8192 * 4)
-    AV950 kda_b,         4096
-    AV950 kda_ga,        4096
-    AV950 kda_og,        (8192 * 4)
-    AV950 kda_y,         (8192 * 4)
-    AV950 mla_qa,        (1536 * 4)
-    AV950 mla_q,         (16384 * 4)
-    AV950 mla_ckv,       4096
-    AV950 mla_qabs,      (32768 * 4)
-    AV950 mla_olat,      (32768 * 4)
-    AV950 mla_attnv,     (16384 * 4)
-    AV950 mlp_gate,      (16384 * 4)
-    AV950 mlp_up,        (12288 * 4)
-    AV950 router_logits, 4096
-    AV950 topk_ids,      4096
-    AV950 topk_w,        4096
-    AV950 sh_mid,        (2048 * 4)
-    AV950 sh_out,        (4096 * 4)
-    AV950 moe_local,     (4096 * 4)
-    AV950 fp8_lut,       4096
-    AV950 logits,        (GLM_VOCAB * 4 + 4096)
-    AV950 argmax_out,    4096
-    AV950 hc_mean_w,     4096
-    AV950 sh_id_zero,    4096
-    AV950 sh_w_one,      4096
+    AV942 streams,       (4 * 4096 * 4)
+    AV942 hc_norm,       (16384 * 4)
+    AV942 hc_proj,       4096
+    AV942 hc_pre,        4096
+    AV942 hc_post,       4096
+    AV942 hc_comb,       4096
+    AV942 x_col,         (4096 * 4)
+    AV942 x_norm,        (4096 * 4)
+    AV942 blk_out,       (4096 * 4)
+    AV942 kda_q,         (8192 * 4)
+    AV942 kda_k,         (8192 * 4)
+    AV942 kda_v,         (8192 * 4)
+    AV942 kda_fa,        4096
+    AV942 kda_g,         (8192 * 4)
+    AV942 kda_b,         4096
+    AV942 kda_ga,        4096
+    AV942 kda_og,        (8192 * 4)
+    AV942 kda_y,         (8192 * 4)
+    AV942 mla_qa,        (1536 * 4)
+    AV942 mla_q,         (16384 * 4)
+    AV942 mla_ckv,       4096
+    AV942 mla_qabs,      (32768 * 4)
+    AV942 mla_olat,      (32768 * 4)
+    AV942 mla_attnv,     (16384 * 4)
+    AV942 mlp_gate,      (16384 * 4)
+    AV942 mlp_up,        (12288 * 4)
+    AV942 router_logits, 4096
+    AV942 topk_ids,      4096
+    AV942 topk_w,        4096
+    AV942 sh_mid,        (2048 * 4)
+    AV942 sh_out,        (4096 * 4)
+    AV942 moe_local,     (4096 * 4)
+    AV942 fp8_lut,       4096
+    AV942 logits,        (GLM_VOCAB * 4 + 4096)
+    AV942 argmax_out,    4096
+    AV942 hc_mean_w,     4096
+    AV942 sh_id_zero,    4096
+    AV942 sh_w_one,      4096
 
     mov     rdi, KARG_RING_BYTES
     mov     esi, KFD_ALLOC_GTT_COHERENT
@@ -724,7 +724,7 @@ run_token_step:
     mov     r8d, GLM_HIDDEN
     call    enq_gemv_bf16
 
-    %macro ENQ_CONV950 3
+    %macro ENQ_CONV942 3
         mov     edi, 32
         call    alloc_karg
         mov     rcx, [rbx + Glm53GpuState.%1]
@@ -744,9 +744,9 @@ run_token_step:
         mov     r9d, 1
         call    kfd_enqueue
     %endmacro
-    ENQ_CONV950 kda_q, kda_conv_q_st, kda_q_conv
-    ENQ_CONV950 kda_k, kda_conv_k_st, kda_k_conv
-    ENQ_CONV950 kda_v, kda_conv_v_st, kda_v_conv
+    ENQ_CONV942 kda_q, kda_conv_q_st, kda_q_conv
+    ENQ_CONV942 kda_k, kda_conv_k_st, kda_k_conv
+    ENQ_CONV942 kda_v, kda_conv_v_st, kda_v_conv
 
     mov     rdi, [rbx + Glm53GpuState.kda_fa]
     mov     rsi, [rbx + Glm53GpuState.x_norm]

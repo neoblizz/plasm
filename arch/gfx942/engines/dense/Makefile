@@ -26,7 +26,8 @@ $(BUILD)/test_kernels: $(BUILD)/test_kernels.o $(BUILD)/kfd.o
 
 verify: $(KERNEL_BINS) $(BUILD)/test_kernels
 	@for k in $(KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx942 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		report=$$(python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx942 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
+		printf '%s\n' "$$report" | tail -n 1; \
 	done
 	! readelf -lW $(BUILD)/test_kernels | grep -q INTERP
 	readelf -lW $(BUILD)/test_kernels | grep GNU_STACK
@@ -38,3 +39,4 @@ test: all
 
 clean:
 	rm -rf $(BUILD)
+	rm -f jobs/test_inputs.bin jobs/test_outputs.bin

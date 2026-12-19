@@ -1,6 +1,6 @@
 ; ============================================================================
 ; arch/gfx942/engines/minimax_m31/minimax_consts.inc
-; MiniMax M3.1 Flash (amd/MiniMax-M3.1-Flash-Quark-MXFP4) CDNA4 (gfx950) ABI
+; MiniMax M3.1 Flash (amd/MiniMax-M3.1-Flash-Quark-MXFP4) CDNA3 (gfx942) ABI
 ; ============================================================================
 %define MM_N_LAYER              60
 %define MM_N_DENSE_LAYERS       3

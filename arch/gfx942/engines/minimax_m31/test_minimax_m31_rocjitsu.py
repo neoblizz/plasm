@@ -1,7 +1,7 @@
 """CPU-executable rocjitsu numerical unit tests for MiniMax M3.1 Flash kernels.
 
 Tests every kernel against an FP64 NumPy reference on BOTH:
-  - gfx950 (CDNA4, Wave64, --wait-checking on)
+  - gfx942 (CDNA3, Wave64, --wait-checking on)
   - gfx1250 (Wave32, --wait-checking all)
 """
 
@@ -15,8 +15,8 @@ import pytest
 
 from tests.rocjitsu.harness import RocjitsuKFD
 
-ARCH = os.environ.get("MM_ARCH", "gfx950")
-WAVE = 64 if ARCH == "gfx950" else 32
+ARCH = os.environ.get("MM_ARCH", "gfx942")
+WAVE = 64 if ARCH == "gfx942" else 32
 REPO = Path(__file__).resolve().parents[4]
 BIN_DIR = REPO / "arch" / ARCH / "engines" / "minimax_m31" / "build"
 
@@ -91,7 +91,7 @@ def test_rmsnorm_gemma(kfd):
     x_b.write_array(x)
     w_b.write_array(w_u16)
     ka = struct.pack("<QQQIf", out_b.va, x_b.va, w_b.va, dim, eps)
-    lds = 16 if ARCH == "gfx950" else 32
+    lds = 16 if ARCH == "gfx942" else 32
     kfd.dispatch(kbuf, ka, grid_x=256, block_x=256, lds_bytes=lds)
     got = out_b.read_array(np.float32, dim).astype(np.float64)
     np.testing.assert_allclose(got, ref, atol=2e-5, rtol=2e-5)

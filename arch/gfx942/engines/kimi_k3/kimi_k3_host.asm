@@ -1,8 +1,8 @@
 ; ============================================================================
 ; arch/gfx942/engines/kimi_k3/kimi_k3_host.asm
-; Zero-libc Static ELF64 CDNA4 (gfx950) KFD Host Engine for Kimi K3 + DSpark
+; Zero-libc Static ELF64 CDNA3 (gfx942) KFD Host Engine for Kimi K3 + DSpark
 ;
-; Embeds all 11 CDNA4 Kimi K3 + DSpark kernel binaries with +4096 B executable
+; Embeds all 11 CDNA3 Kimi K3 + DSpark kernel binaries with +4096 B executable
 ; guard padding, links against ../kfd.o (-static -nostdlib -z noexecstack).
 ; ============================================================================
 
@@ -21,9 +21,9 @@ extern kfd_fini
 %define SHARED_TOTAL_SIZE   0x100000            ; 1 MiB (11 kernels + 4096 B guard pad + buffers)
 
 section .rodata
-m_banner:       db 'KIMI-K3-GFX950: CDNA4 (gfx950) Kimi K3 + RadixArk DSpark Engine (ZERO LIBC)',10,0
-m_pass:         db '*** KIMI-K3-GFX950 ENGINE READY (11 CDNA4 KERNELS, +4096 B GUARD PAD, STATIC ELF64) ***',10,0
-m_fail:         db 'KIMI-K3-GFX950 FATAL',10,0
+m_banner:       db 'KIMI-K3-GFX942: CDNA3 (gfx942) Kimi K3 + RadixArk DSpark Engine (ZERO LIBC)',10,0
+m_pass:         db '*** KIMI-K3-GFX942 ENGINE READY (11 CDNA3 KERNELS, +4096 B GUARD PAD, STATIC ELF64) ***',10,0
+m_fail:         db 'KIMI-K3-GFX942 FATAL',10,0
 
 %macro EMBED_C4 2
 align 64
@@ -85,6 +85,7 @@ _start:
     js .fail
 
     mov rdi, SHARED_TOTAL_SIZE
+    mov esi, KFD_ALLOC_GTT_EXEC
     call kfd_alloc
     test rax, rax
     jz .fail

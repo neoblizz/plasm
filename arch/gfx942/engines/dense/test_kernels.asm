@@ -1,8 +1,8 @@
 ; ============================================================================
 ; arch/gfx942/engines/dense/test_kernels.asm - Pure NASM Static ELF GPU Test Suite
 ;
-; Runs all 8 hand-assembled CDNA4 (gfx950, wave64) LLM decode kernels on live
-; MI355X silicon via kfd.asm (zero libc, zero ROCm). Same inputs and checker
+; Runs all 8 hand-assembled CDNA3 (gfx942, wave64) LLM decode kernels on live
+; MI300X silicon via kfd.asm (zero libc, zero ROCm). Same inputs and checker
 ; as gfx1201; the per-row / per-head kernels launch one wave64 (block_x = 64).
 ;   1. k_embed     (Q8_0 row lookup)
 ;   2. k_rmsnorm   (RMSNorm with LDS tree reduction)
@@ -13,7 +13,7 @@
 ;   7. k_swiglu    (silu(gate) * up)
 ;   8. k_argmax    (greedy argmax over vocab)
 ;
-; Reads build/test_inputs.bin -> runs all 8 kernels -> writes build/test_outputs.bin
+; Reads jobs/test_inputs.bin -> runs all 8 kernels -> writes jobs/test_outputs.bin
 ; ============================================================================
 
 bits 64
@@ -31,11 +31,11 @@ extern kfd_print_str
 extern kfd_print_hex64
 
 section .rodata
-p_in:           db 'build/test_inputs.bin',0
-p_out:          db 'build/test_outputs.bin',0
-m_init:         db 'TEST-GFX950: running all 8 CDNA4 LLM decode kernels via /dev/kfd...',10,0
-m_done:         db 'TEST-GFX950: all 8 kernels completed on live MI355X GPU!',10,0
-m_fail:         db 'TEST-GFX950 FAIL stage=',0
+p_in:           db 'jobs/test_inputs.bin',0
+p_out:          db 'jobs/test_outputs.bin',0
+m_init:         db 'TEST-GFX942: running all 8 CDNA3 LLM decode kernels via /dev/kfd...',10,0
+m_done:         db 'TEST-GFX942: all 8 kernels completed on live MI300X GPU!',10,0
+m_fail:         db 'TEST-GFX942 FAIL stage=',0
 m_nl:           db 10,0
 
 %macro INCBIN_KERNEL 2
@@ -206,7 +206,7 @@ _start:
     mov ecx,blob_argmax_SZ
     call copy_blob
 
-    ; Read build/test_inputs.bin directly into arena+OFF_IN
+    ; Read jobs/test_inputs.bin directly into arena+OFF_IN
     mov edi,AT_FDCWD
     lea rsi,[p_in]
     mov edx,O_RDONLY
@@ -374,7 +374,7 @@ _start:
     test rax,rax
     js .e18
 
-    ; Write build/test_outputs.bin
+    ; Write jobs/test_outputs.bin
     mov edi,AT_FDCWD
     lea rsi,[p_out]
     mov edx,O_WRONLY_CREAT_TRUNC

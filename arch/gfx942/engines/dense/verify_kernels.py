@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""verify_kernels.py - Reference oracle & live numerical verifier for the 8 CDNA4 (gfx950) kernels.
+"""verify_kernels.py - Reference oracle & live numerical verifier for the 8 CDNA3 (gfx942) kernels.
 
 Same datasets and tolerances as arch/gfx1201/engines/dense/verify_kernels.py.
 
 Pure Python stdlib (zero external dependencies; uses struct '<e' for exact IEEE-754 FP16).
 
 Modes:
-  --gen     Generate deterministic build/test_inputs.bin
-  --check   Compare build/test_outputs.bin against reference oracle
+  --gen     Generate deterministic jobs/test_inputs.bin
+  --check   Compare jobs/test_outputs.bin against reference oracle
 """
 
 import argparse
@@ -193,7 +193,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gen", action="store_true")
     ap.add_argument("--check", action="store_true")
-    ap.add_argument("--build-dir", type=Path, default=Path("build"))
+    ap.add_argument("--build-dir", type=Path, default=Path("jobs"))
     args = ap.parse_args()
 
     in_bytes, refs = build_datasets()
@@ -234,7 +234,7 @@ def main():
                 all_ok = all_ok and ok
         if not all_ok:
             sys.exit(1)
-        print("\n*** ALL 8 CDNA4 (gfx950) LLM DECODE KERNELS VERIFIED PASS ***")
+        print("\n*** ALL 8 CDNA3 (gfx942) LLM DECODE KERNELS VERIFIED PASS ***")
 
 
 if __name__ == "__main__":

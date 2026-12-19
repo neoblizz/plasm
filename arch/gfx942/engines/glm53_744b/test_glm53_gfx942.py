@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU unit tests for GLM-5.3 744B gfx950 (CDNA4) kernels via rocjitsu (mi350x)."""
+"""CPU unit tests for GLM-5.3 744B gfx942 (CDNA3) kernels via rocjitsu (mi300x)."""
 
 import math
 import struct
@@ -42,11 +42,11 @@ E4M3_TBL = decode_e4m3fn_table()
 
 @pytest.fixture(scope="module")
 def kfd():
-    with RocjitsuKFD(expected_arch="gfx950") as ctx:
+    with RocjitsuKFD(expected_arch="gfx942") as ctx:
         yield ctx
 
 
-def test_gfx950_rmsnorm_bf16(kfd):
+def test_gfx942_rmsnorm_bf16(kfd):
     rng = np.random.default_rng(11)
     kbuf = kfd.load_kernel(BUILD / "k_glm_rmsnorm_bf16.bin")
     for dim in (512, 2048):
@@ -63,7 +63,7 @@ def test_gfx950_rmsnorm_bf16(kfd):
         np.testing.assert_allclose(got, ref, atol=2e-5, rtol=2e-5)
 
 
-def test_gfx950_gemv_fp8(kfd):
+def test_gfx942_gemv_fp8(kfd):
     rng = np.random.default_rng(12)
     M, K = 160, 256
     w = (
@@ -86,7 +86,7 @@ def test_gfx950_gemv_fp8(kfd):
     np.testing.assert_allclose(got, ref, atol=2e-4, rtol=2e-4)
 
 
-def test_gfx950_gemv_mxfp4(kfd):
+def test_gfx942_gemv_mxfp4(kfd):
     rng = np.random.default_rng(13)
     M, K = 32, 256
     w = rng.integers(0, 256, size=(M, K // 2), dtype=np.uint8)
@@ -114,7 +114,7 @@ def test_gfx950_gemv_mxfp4(kfd):
     np.testing.assert_allclose(got, ref, atol=2e-4, rtol=2e-4)
 
 
-def test_gfx950_gemv_bf16(kfd):
+def test_gfx942_gemv_bf16(kfd):
     rng = np.random.default_rng(14)
     M, K = 32, 256
     w_u16 = f32_to_bf16_u16(rng.standard_normal((M, K)))
@@ -130,7 +130,7 @@ def test_gfx950_gemv_bf16(kfd):
     np.testing.assert_allclose(got, ref, atol=2e-4, rtol=2e-4)
 
 
-def test_gfx950_mla_rope_and_decode(kfd):
+def test_gfx942_mla_rope_and_decode(kfd):
     rng = np.random.default_rng(15)
     n_heads = 2
     max_seq = 4
@@ -194,7 +194,7 @@ def test_gfx950_mla_rope_and_decode(kfd):
             np.testing.assert_allclose(got[h], p @ ref_v[: pos + 1, h, :], atol=2e-4, rtol=2e-4)
 
 
-def test_gfx950_router_swiglu_resadd_argmax(kfd):
+def test_gfx942_router_swiglu_resadd_argmax(kfd):
     rng = np.random.default_rng(16)
     # Router
     logits = rng.standard_normal(256).astype(np.float32)
@@ -252,11 +252,11 @@ def test_gfx950_router_swiglu_resadd_argmax(kfd):
     assert abs(float(vb.read_array(np.float32, 1)[0]) - 55.0) < 1e-5
 
 
-def test_gfx950_router_ties(kfd, tmp_path):
+def test_gfx942_router_ties(kfd, tmp_path):
     """Exact tie-handling regression test for k_glm_router.asm across Wave64 lanes."""
     asm = Path(__file__).resolve().parent / "kernels" / "k_glm_router.asm"
     bin_path = assemble_nasm(asm, out_bin=tmp_path / "k_glm_router.bin")
-    verify_objdump(bin_path, arch="gfx950", skip_desc=256)
+    verify_objdump(bin_path, arch="gfx942", skip_desc=256)
     k_rtr = kfd.load_kernel(bin_path)
     idb, wb, lgb, bib = kfd.alloc(32), kfd.alloc(32), kfd.alloc(1024), kfd.alloc(1024)
     routed_scale = 2.5

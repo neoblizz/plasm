@@ -1,6 +1,6 @@
 ; ============================================================================
 ; arch/gfx942/engines/kimi_k3/kimi_k3_consts.inc
-; Moonshot Kimi K3 / K3.1 Pro + RadixArk DSpark Constants (CDNA4 gfx950 Wave64)
+; Moonshot Kimi K3 / K3.1 Pro + RadixArk DSpark Constants (CDNA3 gfx942 Wave64)
 ; ============================================================================
 
 %define K3_N_LAYER                  93

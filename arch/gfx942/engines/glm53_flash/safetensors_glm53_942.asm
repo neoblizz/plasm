@@ -1,7 +1,7 @@
 ; ============================================================================
-; arch/gfx942/engines/glm53_flash/safetensors_glm53_950.asm
+; arch/gfx942/engines/glm53_flash/safetensors_glm53_942.asm
 ; Zero-libc x86-64 NASM 62-Shard Safetensors Loader for GLM-5.3-Flash
-; Target: 1x gfx950 (CDNA4, all 288 experts on 1 GPU)
+; Target: 1x gfx942 (CDNA3, all 288 experts on 1 GPU)
 ; ============================================================================
 bits 64
 default rel
@@ -148,9 +148,9 @@ layer_suffix_table:
     LMAP ns_sh_ds,      Glm53Layer.sh_d_s
     dq 0, 0
 
-msg_shard:          db '[GLM53-950] Loaded shard ',0
+msg_shard:          db '[GLM53-942] Loaded shard ',0
 msg_of62:           db '/62',10,0
-msg_open_err:       db '[GLM53-950] ERR: open failed: ',0
+msg_open_err:       db '[GLM53-942] ERR: open failed: ',0
 msg_nl:             db 10,0
 
 section .bss

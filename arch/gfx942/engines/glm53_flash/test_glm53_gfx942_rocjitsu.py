@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU rocjitsu unit tests for all gfx950 (CDNA4) GLM-5.3-Flash kernels vs FP64."""
+"""CPU rocjitsu unit tests for all gfx942 (CDNA3) GLM-5.3-Flash kernels vs FP64."""
 
 import struct
 from pathlib import Path
@@ -42,11 +42,11 @@ def bf16_u16_to_f64(u16: np.ndarray) -> np.ndarray:
 
 @pytest.fixture(scope="module")
 def kfd():
-    with RocjitsuKFD(expected_arch="gfx950") as dev:
+    with RocjitsuKFD(expected_arch="gfx942") as dev:
         yield dev
 
 
-def test_gfx950_rmsnorm(kfd):
+def test_gfx942_rmsnorm(kfd):
     rng = np.random.default_rng(11)
     dim = 512
     x = rng.standard_normal(dim).astype(np.float32)
@@ -62,7 +62,7 @@ def test_gfx950_rmsnorm(kfd):
     np.testing.assert_allclose(got, ref, atol=1e-5, rtol=1e-5)
 
 
-def test_gfx950_hc_sinkhorn_collapse_expand(kfd):
+def test_gfx942_hc_sinkhorn_collapse_expand(kfd):
     rng = np.random.default_rng(12)
     proj = rng.standard_normal(24).astype(np.float32)
     base = rng.standard_normal(24).astype(np.float32) * 0.5
@@ -126,7 +126,7 @@ def test_gfx950_hc_sinkhorn_collapse_expand(kfd):
     )
 
 
-def test_gfx950_gemv_bf16_and_fp8(kfd):
+def test_gfx942_gemv_bf16_and_fp8(kfd):
     rng = np.random.default_rng(13)
     N, K = 16, 256
     x = rng.standard_normal(K).astype(np.float32)
@@ -174,7 +174,7 @@ def test_gfx950_gemv_bf16_and_fp8(kfd):
     )
 
 
-def test_gfx950_conv1d_kda_mla_router_moe_argmax(kfd):
+def test_gfx942_conv1d_kda_mla_router_moe_argmax(kfd):
     rng = np.random.default_rng(14)
     # KDA 1 head
     D = 128

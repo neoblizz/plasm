@@ -1,6 +1,6 @@
 ; ============================================================================
 ; arch/gfx942/engines/glm53_flash/glm53_consts.inc
-; GLM-5.3-Flash (amd/GLM-5.3-Flash-Quark-MXFP4) 1x gfx950 (CDNA4) Constants
+; GLM-5.3-Flash (amd/GLM-5.3-Flash-Quark-MXFP4) 1x gfx942 (CDNA3) Constants
 ; ============================================================================
 
 %define GLM_N_LAYER                 45
@@ -34,7 +34,7 @@
 %define GLM_HC_EPS_F32              0x358637BD  ; 1e-6f
 %define GLM_ROUTED_SCALE_F32        0x40200000  ; 2.5f
 
-; Per-layer weight & state record (1-GPU gfx950, 512 bytes/layer)
+; Per-layer weight & state record (1-GPU gfx942, 512 bytes/layer)
 struc Glm53Layer
     .hc_attn_fn:        resq 1
     .hc_attn_base:      resq 1
@@ -93,7 +93,7 @@ struc Glm53Layer
     .sh_u_s:            resq 1
     .sh_d_w:            resq 1
     .sh_d_s:            resq 1
-    ; All 288 routed experts on 1 gfx950 GPU!
+    ; All 288 routed experts on 1 gfx942 GPU!
     .exp_g_w:           resq 1
     .exp_g_s:           resq 1
     .exp_u_w:           resq 1

@@ -1,8 +1,8 @@
 ; ============================================================================
-; arch/gfx942/engines/minimax_m31/minimax_host_gfx950.asm
-; Zero-libc Static ELF64 CDNA4 (gfx950) Host Engine for MiniMax M3.1 Flash
+; arch/gfx942/engines/minimax_m31/minimax_host_gfx942.asm
+; Zero-libc Static ELF64 CDNA3 (gfx942) Host Engine for MiniMax M3.1 Flash
 ;
-; Embeds all 11 native Wave64 CDNA4 kernels with +4096 B executable guard pad.
+; Embeds all 11 native Wave64 CDNA3 kernels with +4096 B executable guard pad.
 ; Initializes /dev/kfd via ../kfd.asm, uploads all 11 kernels into coherent exec
 ; GTT, runs a live self-check dispatch on GemmaRMSNorm + SwiGLU-OAI, and exits.
 ; ============================================================================
@@ -78,8 +78,8 @@ kbin_lens:
     dq kbin_router_end - kbin_router
     dq kbin_argmax_end - kbin_argmax
 
-s_ok:               db '[minimax-m31-gfx950] CDNA4 11-kernel static ELF64 ready',10,0
-s_err_kfd:          db '[minimax-m31-gfx950] FATAL: kfd_init failed',10,0
+s_ok:               db '[minimax-m31-gfx942] CDNA3 11-kernel static ELF64 ready',10,0
+s_err_kfd:          db '[minimax-m31-gfx942] FATAL: kfd_init failed',10,0
 
 section .bss
 alignb 8

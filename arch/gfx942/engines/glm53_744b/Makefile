@@ -21,7 +21,7 @@ ALL_BINS := \
 
 .PHONY: all verify clean
 
-all: $(ALL_BINS) $(BUILD)/glm53_744b_gfx950
+all: $(ALL_BINS) $(BUILD)/glm53_744b_gfx942
 
 $(BUILD):
 	mkdir -p $@
@@ -38,16 +38,16 @@ $(BUILD)/kfd.o: $(ROOT)/arch/gfx942/runtime/kfd.asm $(ROOT)/arch/gfx942/runtime/
 $(BUILD)/glm53_main.o: glm53_main.asm $(ROOT)/arch/gfx942/runtime/kfd_consts.inc $(ALL_BINS) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx942/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/glm53_744b_gfx950: $(BUILD)/glm53_main.o $(BUILD)/kfd.o
+$(BUILD)/glm53_744b_gfx942: $(BUILD)/glm53_main.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 	@! readelf -lW $@ | grep -q INTERP && echo "STATIC_ELF_OK: $@"
 
-verify: $(ALL_BINS) $(BUILD)/glm53_744b_gfx950
+verify: $(ALL_BINS) $(BUILD)/glm53_744b_gfx942
 	@for b in $(ALL_BINS); do \
 		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 "$$b" > /dev/null || exit 1; \
 		echo "ISA_PASS: $$b"; \
 	done
-	@! readelf -lW $(BUILD)/glm53_744b_gfx950 | grep -q INTERP && echo "STATIC_ELF_OK: $(BUILD)/glm53_744b_gfx950"
+	@! readelf -lW $(BUILD)/glm53_744b_gfx942 | grep -q INTERP && echo "STATIC_ELF_OK: $(BUILD)/glm53_744b_gfx942"
 
 clean:
 	rm -rf $(BUILD)
