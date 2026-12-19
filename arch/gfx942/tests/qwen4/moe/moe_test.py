@@ -1,14 +1,15 @@
-"""moe_test.py - GPU test of the gfx950 MoE kernels (k_moe_*) vs a numpy reference.
+"""moe_test.py - GPU test of the gfx942 MoE kernels (k_moe_*) vs a numpy reference.
 
   python3 moe_test.py build [group]   -> jobs/moe_<group>/job.bin (+ meta.npz)
   host: arch/gfx942/tests/ktest/ktest_remote.sh jobs/moe_<group>
   python3 moe_test.py check [group]   -> per-launch max abs / max rel error
 
 Groups: bat (k_moe_q4k/q5k/q6k/iq4xs, gate/up and down modes),
-        gu (k_moe_gu_*), dn (k_moe_dn_*), all (default).
+        gu (k_moe_gu_*), dn (k_moe_dn_*), b8 (both halves), all (default).
+The b8 and all jobs also need the engine's default build for the B8 variants.
 Real per-expert shapes (Qwen4-35B-A3B): gate/up M=512 K=2048, down M=2048 K=512,
-real expert strides (M * row_bytes), real launch shapes of main.asm with the
-gfx950 changes of notes/moe.md. Weights: random GGML blocks (valid f16 d),
+real expert strides (M * row_bytes), real launch shapes of main.asm.
+Weights: random GGML blocks (valid f16 d),
 activations: Q8_1 (f32 d, f32 s = d*sum(q), 32 x i8). The reference is the
 exact float64 dot of the dequantized weights and the dequantized Q8_1 input.
 """
@@ -23,6 +24,8 @@ sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
+ENGINE = KB.parents[1] / "build"
+ACT_H1_OFF = 0x2A000000
 KV = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.float64)
 BB = {"q4k": 144, "q5k": 176, "q6k": 210, "iq4xs": 136}
 EMBD, FF, NUSED = 2048, 512, 8
@@ -162,7 +165,8 @@ def dedup(ids):
 
 
 def silu(g):
-    return g / (1.0 + np.exp(-g))
+    with np.errstate(over="ignore"):
+        return g / (1.0 + np.exp(-g))
 
 
 # ---------------------------------------------------------------- job builder
@@ -175,11 +179,28 @@ class Builder:
 
     def kern(self, name):
         if name not in self.k:
-            self.k[name] = self.j.blob((KB / f"{name}.bin").read_bytes())
+            directory = ENGINE if name.endswith("_b8") or name == "k_copy_f32" else KB
+            self.k[name] = self.j.blob((directory / f"{name}.bin").read_bytes())
         return self.k[name]
+
+    def copy_half(self, offset, total_bytes, to_scratch):
+        size = total_bytes // 2
+        assert size % 16 == 0
+        image, scratch = offset + size, offset + ACT_H1_OFF
+        dst, src = (scratch, image) if to_scratch else (image, scratch)
+        args = Kernarg().ptr(dst).ptr(src).u32(size // 4)
+        self.j.launch(self.kern("k_copy_f32"), args, ((size + 4095) // 4096) * 256, 256)
+
+    def activation(self, data, nb):
+        offset = self.j.buf(data)
+        if nb == 8:
+            self.copy_half(offset, data.nbytes, to_scratch=True)
+        return offset
 
     def case(self, name, ka, grid, block, out_off, ref, lds=0):
         self.j.launch(self.kern(name), ka, grid_x=grid, block_x=block, lds=lds)
+        if name.endswith("_b8"):
+            self.copy_half(out_off, ref.size * 4, to_scratch=False)
         self.cases.append((f"{name}#{len(self.cases)}", out_off, ref.astype(np.float64)))
 
 
@@ -246,13 +267,24 @@ def build(group):
         (4, "_b128", BIG, True),
     )
 
-    if group in ("gu", "all"):
+    if group in ("all", "b8"):
+        j.scratch(ACT_H1_OFF)
+        VARS = (() if group == "b8" else VARS) + ((8, "_b128_b8", BIG, False),)
+
+    def routes(nb, pool, distinct):
+        if nb == 8:
+            halves = (topk(4, POOL), topk(4, pool, distinct=True))
+        else:
+            halves = (topk(nb, pool, distinct),)
+        ids, masks, slots, counts = zip(*(dedup(half) for half in halves))
+        tables = [B.activation(np.concatenate(parts), nb) for parts in (ids, masks, slots)]
+        return np.concatenate(halves), *tables, "+".join(map(str, counts))
+
+    if group in ("gu", "b8", "all"):
         for nb, suf, pool, dis in VARS:
-            ids = topk(nb, pool, dis)
-            ua, um, us, nu = dedup(ids)
-            uao, umo, uso = j.buf(ua), j.buf(um), j.buf(us)
+            ids, uao, umo, uso, nu = routes(nb, pool, dis)
             x_raw, x_deq = quant_q81(rng.normal(0, 1, nb * EMBD))
-            xo = j.buf(x_raw)
+            xo = B.activation(x_raw, nb)
             for fmt in ("q4k", "q5k", "iq4xs"):
                 t = T(fmt, "gu", pool + 1)
                 out = j.buf(nb * NUSED * FF * 4)
@@ -282,25 +314,26 @@ def build(group):
                     q8, q8r = j.buf(nq // 32 * 40), j.buf(nq // 32 * 40)
                     ka.ptr(q8)
                     B.case(f"k_moe_gu_{fmt}{suf}", ka, nb * NUSED * 16 * 512, 512, out, ref, lds=GU_B128_LDS[fmt])
+                    if nb == 8:
+                        B.copy_half(q8, nq // 32 * 40, to_scratch=False)
                     j.launch(B.kern("k_quant_q8_1"), Kernarg().ptr(q8r).ptr(out).u32(nq), grid_x=nq, block_x=64)
                     B.exact.append((f"k_moe_gu_{fmt}{suf} q8 U{nu}", q8, q8r, nq // 32 * 40))
                     continue
                 grid = nb * NUSED * FF * 64
                 B.case(f"k_moe_gu_{fmt}{suf}", ka, grid, 64, out, ref)
 
-    if group in ("dn", "all"):
+    if group in ("dn", "b8", "all"):
         for nb, suf, pool, dis in VARS:
-            ids = topk(nb, pool, dis)
-            ua, um, us, nu = dedup(ids)
-            uao, umo, uso = j.buf(ua), j.buf(um), j.buf(us)
+            ids, uao, umo, uso, nu = routes(nb, pool, dis)
             x_raw, x_deq = quant_q81(rng.normal(0, 1, nb * NUSED * FF))
-            xo = j.buf(x_raw)
+            xo = B.activation(x_raw, nb)
             tw = rng.uniform(0.02, 0.3, nb * NUSED).astype(np.float32)
-            two = j.buf(tw)
+            two = B.activation(tw, nb)
             for fmt in ("q5k", "q6k"):
                 t = T(fmt, "dn", pool)
                 out = j.buf(nb * EMBD * 4)
-                ka = Kernarg().ptr(out).ptr(t.off).ptr(xo).ptr(two).ptr(uao).ptr(umo).ptr(uso).u32(t.stride).u32(nb)
+                ka = Kernarg().ptr(out).ptr(t.off).ptr(xo).ptr(two).ptr(uao).ptr(umo).ptr(uso)
+                ka.u32(t.stride).u32(4 if nb == 8 else nb)
                 ref = np.zeros(nb * EMBD)
                 for tok in range(nb):
                     for s in range(NUSED):
@@ -308,7 +341,8 @@ def build(group):
                         xs = x_deq[(tok * NUSED + s) * FF : (tok * NUSED + s + 1) * FF]
                         ref[tok * EMBD : (tok + 1) * EMBD] += float(tw[tok * NUSED + s]) * (t.deq(e) @ xs)
                 if suf:  # perf version: 4 rows x 8 waves per WG, LDS x
-                    B.case(f"k_moe_dn_{fmt}{suf}", ka, (EMBD // 4) * 512, 512, out, ref, lds=DN_B128_LDS[fmt])
+                    grid = (nb // 4) * (EMBD // 4) * 512
+                    B.case(f"k_moe_dn_{fmt}{suf}", ka, grid, 512, out, ref, lds=DN_B128_LDS[fmt])
                 else:  # (a) K-split: grid x2
                     B.case(f"k_moe_dn_{fmt}{suf}", ka, EMBD * 64, 64, out, ref)
 
@@ -322,7 +356,7 @@ def build(group):
         exact_names=np.array([c[0] for c in B.exact]),
         **{f"ref{i}": c[2] for i, c in enumerate(B.cases)},
     )
-    print(f"wrote {d / 'job.bin'}: {len(B.cases)} launches, image {len(j.img) / 2**20:.1f} MiB")
+    print(f"wrote {d / 'job.bin'}: {len(j.launches)} launches, image {len(j.img) / 2**20:.1f} MiB")
 
 
 def check(group):

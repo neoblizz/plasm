@@ -35,9 +35,8 @@ Q4 = HERE.parents[1] / "engines" / "qwen4"
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
 sys.path.insert(0, str(HERE / "moe"))
 sys.path.insert(0, str(HERE))
-from fp8_test import F8, acts, bdot, bf16_rne, gen_w, quant, silu
+from fp8_test import F8, acts, bdot, bf16_rne, dedup_b4, gen_w, quant, silu
 from ktest import Job, Kernarg
-from ktest_moe_fp8_b8 import dedup_b4
 
 OUT_DIR = HERE / "ffn_b4_out"
 JOB_CHK = OUT_DIR / "job_chk"
@@ -191,8 +190,8 @@ def full_oracle_b4(x_f32, x_is_bf16, w_rtr, w_shg, w_shu, w_shd, w_shgate, wg, s
 def build_check():
     rng = np.random.default_rng(20261216)
     j = Job()
-    kffn_f32 = j.blob((OUT_DIR / "k_ffn_fp8_b4.bin").read_bytes())
-    kffn_bf16 = j.blob((OUT_DIR / "k_ffn_fp8_b4_bf16.bin").read_bytes())
+    kffn_f32 = j.blob((KB_BASE / "k_ffn_fp8_b4.bin").read_bytes())
+    kffn_bf16 = j.blob((KB_BASE / "k_ffn_fp8_b4_bf16.bin").read_bytes())
     kgd4 = j.blob((KB_BASE / "k_moe_gudn_fp8.bin").read_bytes())
 
     NE = 65
@@ -453,9 +452,9 @@ def build_time(reps):
     """
     rng = np.random.default_rng(42)
     j = Job()
-    kffn_f32_c0 = j.blob((OUT_DIR / "k_ffn_fp8_b4.bin").read_bytes())
+    kffn_f32_c0 = j.blob((KB_BASE / "k_ffn_fp8_b4.bin").read_bytes())
     kffn_f32_nt = j.blob((OUT_DIR / "k_ffn_fp8_b4_nt.bin").read_bytes())
-    kffn_bf16_c0 = j.blob((OUT_DIR / "k_ffn_fp8_b4_bf16.bin").read_bytes())
+    kffn_bf16_c0 = j.blob((KB_BASE / "k_ffn_fp8_b4_bf16.bin").read_bytes())
     kffn_bf16_nt = j.blob((OUT_DIR / "k_ffn_fp8_b4_bf16_nt.bin").read_bytes())
 
     # Production 5-dispatch B=4 baseline kernels

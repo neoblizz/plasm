@@ -1,4 +1,4 @@
-"""ktest_df_select_v2.py - Verify and benchmark k_df_select_smp_v2 vs k_df_select_smp on MI355X."""
+"""ktest_df_select_v2.py - Verify and benchmark k_df_select_smp_v2 vs k_df_select -DSMP_Q on MI300X."""
 
 import sys
 from pathlib import Path
@@ -167,8 +167,8 @@ def build_acc():
         )
 
     j = Job()
-    k_ref = j.blob((BUILD / "k_df_select_smp.bin").read_bytes())
-    k_v2 = j.blob((BUILD / "k_df_select_smp_v2.bin").read_bytes())
+    k_ref = j.blob((BUILD / "k_df_select_smp_ref.bin").read_bytes())
+    k_v2 = j.blob((BUILD / "k_df_select_smp.bin").read_bytes())
     po, so = j.buf(pcb), j.buf(scb)
     # Single shared 8 KiB scratch reused across ALL 28 consecutive launches (tests self-resetting!)
     scr = j.buf(np.zeros(8192 // 4, np.uint32))
@@ -186,7 +186,7 @@ def build_acc():
         c["oo_ref"] = j.buf(np.full(8, 0xDEADBEEF, np.uint32))
         c["qo_ref"] = j.buf(np.full(7 * 32, 0xCAFEBABE, np.uint32))
         ka_ref = make_ka(c["oo_ref"], ao, ho, io, vo, po, so, V, c["qo_ref"], c["scale"], c["seed"], sto)
-        j.launch(k_ref, ka_ref, grid_x=64, block_x=64, lds=124992)
+        j.launch(k_ref, ka_ref, grid_x=64, block_x=64, lds=9920)
 
         c["oo_v2"] = j.buf(np.full(8, 0xDEADBEEF, np.uint32))
         c["qo_v2"] = j.buf(np.full(7 * 32, 0xCAFEBABE, np.uint32))
@@ -249,8 +249,8 @@ def build_bench():
     rng = np.random.default_rng(777)
     n = 20
     for mode, bin_name, gx, bx, lds, use_scr in [
-        ("ref", "k_df_select_smp.bin", 64, 64, 124992, False),
-        ("v2", "k_df_select_smp_v2.bin", 25 * 512, 512, 13312, True),
+        ("ref", "k_df_select_smp_ref.bin", 64, 64, 9920, False),
+        ("v2", "k_df_select_smp.bin", 25 * 512, 512, 13312, True),
     ]:
         j = Job()
         kb = j.blob((BUILD / bin_name).read_bytes())

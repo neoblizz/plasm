@@ -173,6 +173,7 @@ def check(name):
             f"|S| max {np.abs(SA).max():.3f} {'ok' if good else 'FAIL'}"
         )
     print("PASS" if ok else "FAIL")
+    return ok
 
 
 if __name__ == "__main__":
@@ -180,4 +181,4 @@ if __name__ == "__main__":
         (JOBS / sys.argv[2]).mkdir(parents=True, exist_ok=True)
         build(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "check")
     else:
-        check(sys.argv[2])
+        sys.exit(0 if check(sys.argv[2]) else 1)

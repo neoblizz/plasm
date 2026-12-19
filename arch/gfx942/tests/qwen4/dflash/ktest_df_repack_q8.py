@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bit-exact correctness + full 33-matrix DFlash2 boot timing for k_df_repack_q8_mfma.asm."""
 
-import re
+import os
 import struct
 import subprocess
 import sys
@@ -16,7 +16,7 @@ KDIR = Q4 / "kernels"
 ROOT = Path(__file__).resolve().parents[5]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx942/runtime", "tools/prof", "serving")]
 TOOL = Q4.parents[3] / "toolchain"
-DOT_CHK = Q4.parents[1] / "tests" / "qwen4" / "gemv" / "dot_haz_check.py"
+OBJDUMP = Path(os.environ.get("LLVM_BIN", os.environ.get("LLVM", "/opt/rocm/llvm/bin"))) / "llvm-objdump"
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 from ktest import Job, Kernarg
 
@@ -65,18 +65,25 @@ def build_and_verify(bdir: Path):
         check=True,
     )
     subprocess.run(
-        [sys.executable, str(TOOL / "verify" / "rdna.py"), "--arch", "gfx950", str(out)],
+        [
+            sys.executable,
+            str(TOOL / "verify" / "rdna.py"),
+            "--arch",
+            "gfx942",
+            "--objdump",
+            str(OBJDUMP),
+            "--skip-desc",
+            "256",
+            str(out),
+        ],
         check=True,
         stdout=subprocess.DEVNULL,
     )
-    r_dot = subprocess.run(
-        [sys.executable, str(DOT_CHK), str(out)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    m = re.search(r"(\d+\s+dot hazards)", r_dot.stdout)
-    print(f"  [k_df_repack_q8_mfma] {out.stat().st_size} B  rdna=PASS  {m.group(1) if m else r_dot.stdout.strip()}")
+    for checker in ("cdna3_check.py", "cdna3_hazards.py"):
+        subprocess.run(
+            [sys.executable, str(TOOL / "verify" / checker), "--objdump", str(OBJDUMP), str(out)], check=True
+        )
+    print(f"  [k_df_repack_q8_mfma] {out.stat().st_size} B rdna=PASS")
     return out
 
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """ktest_m3_fast.py - Accuracy & true cold-HBM (768 MiB pool, B8_HALVES 0x2A000000)
-benchmarks on GPU 3 (75) for:
+benchmarks on gfx942 for:
   1. k_gemv_bf16_b8_m3_fast.asm (X_BF16=0/1, SK2=0/1, PAR_ATOM=0/1, plus M2/Q BF16-X bonus)
   2. k_gdn_conv_delta_b8_fast_bf16out.asm (bit-exact vs f32_to_bf16(f32out)!)"""
 
@@ -10,14 +10,15 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ktest"))
+from ktest import Job, Kernarg
+
 HERE = Path(__file__).resolve().parent
 Q4 = HERE.parents[1] / "engines" / "qwen4"
 KDIR = Q4 / "kernels"
 # NASM search path, as NASM_INC in the Makefiles: the kernels %include these by bare name
 ROOT = Path(__file__).resolve().parents[4]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx942/runtime", "tools/prof", "serving")]
-sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg
 
 
 def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
@@ -40,9 +41,7 @@ def nasm_build(src: Path, dst: Path, defs=()):
 
 
 def m3_lds(ks, rb, half, sk2):
-    w_slice = (8 if half else 16) * 1040
-    epi_blks = 4 if (sk2 == 0 and rb == 3 and ks == 4) else rb
-    return ks * w_slice + epi_blks * ks * 1024
+    return ks * (8 if half else 16) * 1024
 
 
 def compile_all(out_dir: Path):
@@ -94,8 +93,11 @@ def compile_all(out_dir: Path):
         bins[tag] = (b, ks * 64, m3_lds(ks, rb, half, sk2))
 
     # GDN original f32out vs new bf16out
-    b_gdn_f32 = nasm_build(KDIR / "k_gdn_conv_delta_b8_fast.asm", out_dir / "gdn_f32out.bin")
-    b_gdn_bf16 = nasm_build(KDIR / "k_gdn_conv_delta_b8_fast_bf16out.asm", out_dir / "gdn_bf16out.bin")
+    gdn_fast = KDIR / "k_gdn_conv_delta_b8_fast_bf16out.asm"
+    b_gdn_ref = nasm_build(KDIR / "k_gdn_conv_delta_b4.asm", out_dir / "gdn_ref.bin", ["-DB8", "-DF32OUT"])
+    b_gdn_f32 = nasm_build(gdn_fast, out_dir / "gdn_f32out.bin", ["-DF32OUT"])
+    b_gdn_bf16 = nasm_build(gdn_fast, out_dir / "gdn_bf16out.bin")
+    bins["gdn_ref"] = (b_gdn_ref, 256, 7424)
     bins["gdn_f32out"] = (b_gdn_f32, 384, 17792)
     bins["gdn_bf16out"] = (b_gdn_bf16, 384, 17792)
     return bins
@@ -232,12 +234,15 @@ def build_acc(out_dir: Path, bins):
 
 
 def build_gdn_acc(out_dir: Path, bins):
-    """Run original k_gdn_conv_delta_b8_fast (f32out) and new bf16out side-by-side
-    on identical random inputs with exact 0x2A000000 halves layout via scratch!"""
+    """Require exact BF16 RNE of the fast F32 path, and cross-check that F32
+    path against two-pass B8 (different RMS reduction pairs and gate order).
+
+    Each input row is 8192 QKV floats followed by 4096 Z floats. The kernels
+    take a pointer to Z and subtract 32 KiB to load QKV. Poison that much
+    memory before each half so passing the row base instead cannot go unnoticed.
+    """
     rng = np.random.default_rng(42)
     j = Job()
-    kb_f32 = j.blob(bins["gdn_f32out"][0].read_bytes())
-    kb_bf16 = j.blob(bins["gdn_bf16out"][0].read_bytes())
 
     INC = str(Path(__file__).resolve().parents[4] / "toolchain" / "isa" / "cdna3_gfx942.inc")
     cp_asm = out_dir / "k_copy_dw.asm"
@@ -269,8 +274,8 @@ times (256 - 64) db 0
 
     qkv_h0 = rng.standard_normal((4, 8192)).astype(np.float32) * 0.2
     qkv_h1 = rng.standard_normal((4, 8192)).astype(np.float32) * 0.2
-    z_h0 = rng.standard_normal((4, 12288)).astype(np.float32) * 0.2
-    z_h1 = rng.standard_normal((4, 12288)).astype(np.float32) * 0.2
+    qkvz_h0 = rng.standard_normal((4, 12288)).astype(np.float32) * 0.2
+    qkvz_h1 = rng.standard_normal((4, 12288)).astype(np.float32) * 0.2
     ba_h0 = rng.standard_normal((4, 64)).astype(np.float32) * 0.2
     ba_h1 = rng.standard_normal((4, 64)).astype(np.float32) * 0.2
     S_in = rng.standard_normal((32, 128, 128)).astype(np.float32) * 0.05
@@ -281,59 +286,56 @@ times (256 - 64) db 0
     conv_w = rng.standard_normal((8192, 4)).astype(np.float32) * 0.2
 
     b_qkv0, b_qkv1 = j.buf(qkv_h0), j.buf(qkv_h1)
-    b_z0, b_z1 = j.buf(z_h0), j.buf(z_h1)
+    b_qkvz0, b_qkvz1 = j.buf(qkvz_h0), j.buf(qkvz_h1)
     b_ba0, b_ba1 = j.buf(ba_h0), j.buf(ba_h1)
     b_Sin = j.buf(S_in)
     b_dt, b_a, b_nm = j.buf(dt_bias), j.buf(ssm_a), j.buf(ssm_norm)
     b_csin, b_cw = j.buf(conv_s_in), j.buf(conv_w)
-    b_ctr1 = j.buf(np.zeros(320, np.uint32))
-    b_ctr2 = j.buf(np.zeros(320, np.uint32))
-
-    b_out_f32_0 = j.buf(np.zeros(4 * 4096, np.float32))
-    b_out_f32_1 = j.buf(np.zeros(4 * 4096, np.float32))
-    b_out_bf16_0 = j.buf(np.zeros(4 * 4096, np.uint16))
-    b_out_bf16_1 = j.buf(np.zeros(4 * 4096, np.uint16))
 
     H1 = 0x2A000000
     act = j.scratch(H1 + 2 * 1024 * 1024)
-    p_out_f32 = act + 0x000000
-    p_out_bf16 = act + 0x040000
-    p_qkv = act + 0x080000
-    p_z = act + 0x100000
+    p_qkv_conv = act + 0x080000
+    p_qkvz = act + 0x100000
+    p_z = p_qkvz + 8192 * 4
     p_ba = act + 0x180000
 
     s_arena = j.scratch(0x10000000 + 32 * 1024 * 1024)
     sout_stride = 4 * 1024 * 1024
     conv_delta = 2 * 1024 * 1024
 
-    copy_dw(p_qkv, b_qkv0, 4 * 8192)
-    copy_dw(p_qkv + H1, b_qkv1, 4 * 8192)
-    copy_dw(p_z, b_z0, 4 * 12288)
-    copy_dw(p_z + H1, b_z1, 4 * 12288)
+    poison = j.buf(np.full(8192, np.nan, dtype=np.float32))
+    for half, source in ((0, b_qkvz0), (H1, b_qkvz1)):
+        copy_dw(p_qkvz + half - 8192 * 4, poison, 8192)
+        copy_dw(p_qkvz + half, source, 4 * 12288)
     copy_dw(p_ba, b_ba0, 4 * 64)
     copy_dw(p_ba + H1, b_ba1, 4 * 64)
 
     def gdn_ka(p_out, p_ctr):
-        ka = Kernarg().ptr(p_out).ptr(p_qkv).ptr(p_z).ptr(p_ba).ptr(b_Sin).ptr(b_dt).ptr(b_a).ptr(b_nm)
+        ka = Kernarg().ptr(p_out).ptr(p_qkv_conv).ptr(p_z).ptr(p_ba).ptr(b_Sin).ptr(b_dt).ptr(b_a).ptr(b_nm)
         for t in range(4):
             ka = ka.ptr(s_arena + t * sout_stride)
         ka = ka.ptr(b_csin).ptr(b_cw).u64(conv_delta).ptr(p_ctr)
         return ka
 
-    j.launch(kb_f32, gdn_ka(p_out_f32, b_ctr1), grid_x=256 * 384, block_x=384, lds=17792, queued=False)
-    copy_dw(p_qkv, b_qkv0, 4 * 8192)
-    copy_dw(p_qkv + H1, b_qkv1, 4 * 8192)
-    j.launch(kb_bf16, gdn_ka(p_out_bf16, b_ctr2), grid_x=256 * 384, block_x=384, lds=17792, queued=False)
-
-    copy_dw(b_out_f32_0, p_out_f32, 4 * 4096)
-    copy_dw(b_out_f32_1, p_out_f32 + H1, 4 * 4096)
-    copy_dw(b_out_bf16_0, p_out_bf16, 4 * 2048)
-    copy_dw(b_out_bf16_1, p_out_bf16 + H1, 4 * 2048)
+    captures = []
+    for variant, offset, words in [
+        ("gdn_ref", 0, 16384),
+        ("gdn_f32out", 0x20000, 16384),
+        ("gdn_bf16out", 0x40000, 8192),
+    ]:
+        binary, block, lds = bins[variant]
+        kernel = j.blob(binary.read_bytes())
+        counters = j.buf(np.zeros(320, np.uint32))
+        copy_dw(p_qkv_conv, b_qkv0, 4 * 8192)
+        copy_dw(p_qkv_conv + H1, b_qkv1, 4 * 8192)
+        j.launch(kernel, gdn_ka(act + offset, counters), grid_x=256 * block, block_x=block, lds=lds, queued=False)
+        for half in (0, H1):
+            output = j.buf(words * 4)
+            copy_dw(output, act + offset + half, words)
+            captures.append(output)
 
     j.write(out_dir / "gdn_acc_job.bin")
-    np.save(
-        out_dir / "gdn_acc_meta.npy", np.array([b_out_f32_0, b_out_f32_1, b_out_bf16_0, b_out_bf16_1], dtype=np.int64)
-    )
+    np.save(out_dir / "gdn_acc_meta.npy", np.array(captures, dtype=np.int64))
     print("Built GDN BF16OUT bit-exact accuracy job (with exact 0x2A000000 halves!)")
 
 
@@ -368,11 +370,19 @@ def check_acc(out_dir: Path):
     print("ALL GEMV ACCURACY TESTS PASS!")
 
     gout = (out_dir / "gdn_acc_out.bin").read_bytes()
-    b_f0, b_f1, b_b0, b_b1 = np.load(out_dir / "gdn_acc_meta.npy").tolist()
+    b_ref0, b_ref1, b_f0, b_f1, b_b0, b_b1 = np.load(out_dir / "gdn_acc_meta.npy").tolist()
     f0 = Job.view(gout, b_f0, np.float32, 4 * 4096)
     f1 = Job.view(gout, b_f1, np.float32, 4 * 4096)
     b0 = Job.view(gout, b_b0, np.uint16, 4 * 4096)
     b1 = Job.view(gout, b_b1, np.uint16, 4 * 4096)
+    for half, (ref_off, fast, packed) in enumerate([(b_ref0, f0, b0), (b_ref1, f1, b1)]):
+        ref = Job.view(gout, ref_off, np.float32, 4 * 4096)
+        if not (np.isfinite(ref).all() and np.isfinite(fast).all()):
+            raise AssertionError(f"nonfinite GDN output in half {half}")
+        np.testing.assert_allclose(fast, ref, rtol=2e-5, atol=3e-6)
+        ulps = np.abs(packed.astype(np.int32) - f32_to_bf16_u16(ref).astype(np.int32))
+        assert np.max(ulps) <= 1
+        print(f"  two-pass h{half}: max_f32_diff={np.max(np.abs(fast - ref)):.2e} bf16_1ulp={np.count_nonzero(ulps)}")
     ref_b0, ref_b1 = f32_to_bf16_u16(f0), f32_to_bf16_u16(f1)
     mism0 = int(np.sum(b0 != ref_b0))
     mism1 = int(np.sum(b1 != ref_b1))

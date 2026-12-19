@@ -1,15 +1,19 @@
-"""k_gdn_conv_delta_b4 (fused conv4+SiLU + gated delta rule, B=4) test (gfx950).
+"""k_gdn_conv_delta_b4 (fused conv4+SiLU + gated delta rule, B=4 or 8) test (gfx942).
 
     python3 gdn_fused_test.py build      (in the dev container) -> jobs/gdn_fused/job.bin
     ktest_remote.sh jobs/gdn_fused        (on the host)
     python3 gdn_fused_test.py check
 
+For the engine's two-pass variant, build qwen4 all, set B8=1 for both Python
+commands and use jobs/gdn_fused_b8. The reference carries state across token 4.
+
 Chain: k_gdn_conv_delta_b4 (grid 256*256, block 256, lds 7424) then the
-unchanged k_gdn_norm_gate_q8 epilogue (same kernarg prefix). Checks the conv
-checkpoints, S_out[0..3], the pre-norm out over v and the Q8_1 outputs against
+k_gdn_norm_gate_q8 epilogue (same kernarg prefix). Checks the conv
+checkpoints, every S_out, the pre-norm out over v and the Q8_1 outputs against
 numpy float64 references (same math as gdn_test.py job d + conv).
 """
 
+import os
 import pickle
 import sys
 from pathlib import Path
@@ -21,6 +25,9 @@ sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
+ENGINE = KB.parents[1] / "build"
+ACT_H1_OFF = 0x2A000000
+STATE_H1_OFF = 0x10000000
 F32 = np.float32
 SZ = 32 * 128 * 128
 CONV_OFF = SZ * 4 + 0x10000  # conv checkpoint t = S_out[t] + CONV_OFF
@@ -98,38 +105,64 @@ def f32_check(name, got, ref, atol, rtol):
     return ok
 
 
-def build():
+def build(nt):
     rng = np.random.default_rng(4242)
     j = Job()
-    kf = j.blob((KB / "k_gdn_conv_delta_b4.bin").read_bytes())
-    kn = j.blob((KB / "k_gdn_norm_gate_q8.bin").read_bytes())
+    if nt == 8:
+        kf = j.blob((ENGINE / "k_gdn_conv_delta_b4_b8.bin").read_bytes())
+        kn = j.blob((ENGINE / "k_gdn_norm_gate_b8.bin").read_bytes())
+    else:
+        kf = j.blob((KB / "k_gdn_conv_delta_b4.bin").read_bytes())
+        kn = j.blob((KB / "k_gdn_norm_gate_q8.bin").read_bytes())
     dt = rng.normal(-2, 1, 32).astype(F32)
     sa = (-rng.uniform(0.1, 10, 32)).astype(F32)
     sn = rng.uniform(0.5, 1.5, 128).astype(F32)
-    qkvz = rng.normal(0, 1, (6, 12288)).astype(F32)
-    ba = rng.normal(0, 1, (6, 64)).astype(F32)
+    qkvz = rng.normal(0, 1, (nt + 2, 12288)).astype(F32)
+    ba = rng.normal(0, 1, (nt + 2, 64)).astype(F32)
     ba[:, 32 + 7] = 25.0
     cst = rng.normal(0, 1, (3, 8192)).astype(F32)
     cw = rng.normal(0, 0.5, (8192, 4)).astype(F32)
     S0 = rng.normal(0, 0.05, (32, 128, 128)).astype(F32)
-    qkv_conv0 = rng.normal(0, 1, (6, 8192)).astype(F32)  # garbage: kernel writes only pre-norm out over v
+    qkv_conv0 = rng.normal(0, 1, (nt + 2, 8192)).astype(F32)  # garbage: kernel writes only pre-norm out over v
     dto, sao, sno = j.buf(dt), j.buf(sa), j.buf(sn)
     qzo, bao, csto, cwo, sio = j.buf(qkvz), j.buf(ba), j.buf(cst), j.buf(cw), j.buf(S0)
     qco = j.buf(qkv_conv0)
-    oq = j.buf(6 * 5120)
-    so = [j.buf(CONV_OFF + 3 * 8192 * 4) for _ in range(4)]
-    ka = Kernarg().ptr(oq).ptr(qco).ptr(qzo + 32768).ptr(bao).ptr(sio).ptr(dto).ptr(sao).ptr(sno)
-    for s_ in so:
-        ka.ptr(s_)
-    ka.ptr(csto).ptr(cwo).u64(CONV_OFF)
+    oq = j.buf((nt + 2) * 5120)
+    so = [j.buf(CONV_OFF + cst.nbytes) for _ in range(nt)]
+
+    def prefix():
+        args = Kernarg().ptr(oq).ptr(qco).ptr(qzo + 32768).ptr(bao).ptr(sio).ptr(dto).ptr(sao).ptr(sno)
+        for state in so[:4]:
+            args.ptr(state)
+        return args
+
+    if nt == 8:
+        j.scratch(ACT_H1_OFF)
+        copier = j.blob((ENGINE / "k_copy_f32.bin").read_bytes())
+
+        def copy(dst, src, size):
+            args = Kernarg().ptr(dst).ptr(src).u32(size // 4)
+            j.launch(copier, args, grid_x=((size + 4095) // 4096) * 256, block_x=256)
+
+        for base, values in ((qzo, qkvz), (bao, ba), (qco, qkv_conv0)):
+            copy(base + ACT_H1_OFF, base + 4 * values.strides[0], values[4:].nbytes)
+
+    ka = prefix().ptr(csto).ptr(cwo).u64(CONV_OFF)
     j.launch(kf, ka, grid_x=256 * 256, block_x=256, lds=GDN_LDS)
-    j.launch(kn, ka, grid_x=128 * 64, block_x=64)
+    norm = prefix().u64(ACT_H1_OFF) if nt == 8 else prefix()
+    j.launch(kn, norm, grid_x=nt * 32 * 64, block_x=64)
+    if nt == 8:
+        copy(qco + 4 * qkv_conv0.strides[0], qco + ACT_H1_OFF, qkv_conv0[4:].nbytes)
+        copy(oq + 4 * 5120, oq + ACT_H1_OFF, 4 * 5120)
+        for first, second in zip(so[:4], so[4:]):
+            copy(second, first + STATE_H1_OFF, S0.nbytes)
+            copy(second + CONV_OFF, first + STATE_H1_OFF + CONV_OFF, cst.nbytes)
     # reference
     p64 = lambda a: a.astype(np.float64)
     st = p64(cst)
     S = p64(S0)
     ref = {"st": [], "S": [], "pre": [], "y": []}
-    for t in range(4):
+    for t in range(nt):
         yc, st = ref_conv_step(p64(qkvz[t, :8192]), st, p64(cw))
         ref["st"].append(st.copy())
         y, pre = ref_gdn_token(S, yc, p64(qkvz[t, 8192:]), p64(ba[t]), dt, sa, sn)
@@ -142,30 +175,32 @@ def build():
 
 def check(out, meta, ref):
     ok = True
-    print("k_gdn_conv_delta_b4 + k_gdn_norm_gate_q8 (n_tok 4)")
-    for t in range(4):
+    nt = len(meta["so"])
+    print(f"k_gdn_conv_delta_b4 + k_gdn_norm_gate_q8 (n_tok {nt})")
+    for t in range(nt):
         ok &= f32_check(f"conv st_out[{t}]", Job.view(out, meta["so"][t] + CONV_OFF, F32, 3 * 8192), ref["st"][t], 0, 0)
-    for t in range(4):
+    for t in range(nt):
         ok &= f32_check(f"S_out[{t}]", Job.view(out, meta["so"][t], F32, SZ), ref["S"][t], 1e-5, 1e-4)
-    qc = Job.view(out, meta["qco"], F32, 6 * 8192).reshape(6, 8192)
-    for t in range(4):
+    qc = Job.view(out, meta["qco"], F32, meta["qc0"].size).reshape(meta["qc0"].shape)
+    for t in range(nt):
         ok &= f32_check(f"pre-norm out[{t}] (over v)", qc[t, 4096:], ref["pre"][t], 1e-5, 1e-4)
     ok &= f32_check(
-        "qkv_conv q/k + tokens>=4 untouched",
-        np.concatenate([qc[:4, :4096].ravel(), qc[4:].ravel()]),
-        np.concatenate([meta["qc0"][:4, :4096].ravel(), meta["qc0"][4:].ravel()]),
+        f"qkv_conv q/k + tokens>={nt} untouched",
+        np.concatenate([qc[:nt, :4096].ravel(), qc[nt:].ravel()]),
+        np.concatenate([meta["qc0"][:nt, :4096].ravel(), meta["qc0"][nt:].ravel()]),
         0,
         0,
     )
-    for t in range(4):
+    for t in range(nt):
         ok &= q8_check(f"gdn_out_q8[{t}]", out[meta["oq"] + t * 5120 : meta["oq"] + (t + 1) * 5120], ref["y"][t])
     return ok
 
 
 def main():
-    d = HERE / "jobs" / "gdn_fused"
+    nt = 8 if os.environ.get("B8") == "1" else 4
+    d = HERE / "jobs" / ("gdn_fused_b8" if nt == 8 else "gdn_fused")
     if sys.argv[1] == "build":
-        j, meta, ref = build()
+        j, meta, ref = build(nt)
         j.write(d / "job.bin")
         (d / "meta.pkl").write_bytes(pickle.dumps((meta, ref)))
         print(f"wrote {d / 'job.bin'}: {len(j.launches)} launches, {len(j.img) >> 20} MiB")

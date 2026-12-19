@@ -10,16 +10,15 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "toolchain" / "verify"))
-from rdna import wrap_amdgpu_elf
+from amdgpu import wrap_amdgpu_elf
 
-OD = "/usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin/llvm-objdump"
 bad = 0
 for p in sys.argv[1:]:
     p = Path(p)
     with tempfile.TemporaryDirectory() as td:
         o = Path(td) / "k.o"
-        o.write_bytes(wrap_amdgpu_elf(p.read_bytes()[256:], p.stem))
-        out = subprocess.check_output([OD, "-d", "--mcpu=gfx942", str(o)], text=True)
+        o.write_bytes(wrap_amdgpu_elf(p.read_bytes()[256:], p.stem, arch="gfx942"))
+        out = subprocess.check_output(["llvm-objdump", "-d", "-z", "--mcpu=gfx942", str(o)], text=True)
     ins = [m.group(1) for m in (re.match(r"^\s+(\S.*?)\s*//", l) for l in out.splitlines()) if m]
     n = 0
     for i, a in enumerate(ins):

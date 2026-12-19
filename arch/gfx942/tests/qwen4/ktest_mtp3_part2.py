@@ -33,9 +33,9 @@ def ka_bfx_b4(y, w, x, M, K, ldx, ldy, mode=0, gpw=1, w2=0):
 
 
 def rand_fp8_bytes(rng, shape):
-    mag = rng.integers(0, 120, size=shape, dtype=np.uint8)  # finite E4M3FN
+    mag = rng.integers(0, 120, size=shape, dtype=np.uint8)
     sgn = rng.integers(0, 2, size=shape, dtype=np.uint8) << 7
-    return (mag | sgn).astype(np.uint8)
+    return np.where(mag == 0, 0, mag | sgn).astype(np.uint8)
 
 
 # ============================================================================

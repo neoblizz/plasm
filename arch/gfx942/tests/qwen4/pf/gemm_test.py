@@ -126,6 +126,7 @@ def check(name):
         ok &= bool(good)
         print(f"T={T:5d} N={N:6d} K={K:5d}: max err {err:.3e}  (bound {2e-6 * scale:.3e}) {'ok' if good else 'FAIL'}")
     print("PASS" if ok else "FAIL")
+    return ok
 
 
 if __name__ == "__main__":
@@ -133,4 +134,4 @@ if __name__ == "__main__":
         (JOBS / sys.argv[2]).mkdir(parents=True, exist_ok=True)
         build(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "check")
     else:
-        check(sys.argv[2])
+        sys.exit(0 if check(sys.argv[2]) else 1)

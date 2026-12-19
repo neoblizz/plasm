@@ -1,4 +1,4 @@
-"""gdn group GPU tests (gfx950 ports of the qwen4 GDN / attention kernels).
+"""gdn group GPU tests (gfx942 ports of the qwen4 GDN / attention kernels).
 
     python3 gdn_test.py build a|d      (in the dev container) -> jobs/gdn_<x>/job.bin
     ktest_remote.sh jobs/gdn_<x>        (on the host)
@@ -6,10 +6,12 @@
 
 Job a: k_conv4_silu (3 chained steps), k_conv4_silu_b4, k_conv4_silu_b6 (n_tok 4/5/6),
        k_qk_norm_rope (B=1, B=4), k_gqa_gate (F32 and Q8_1 out), k_gqa_gate_fast.
+       With B8=1, also stage tokens 4..7 at the engine's second activation offset
+       for RoPE and split GQA. Use jobs/gdn_a_b8 and set B8=1 for build and check.
 Job d: k_delta128 (3 chained steps), k_delta128_b4, k_delta128_b6 (n_tok 6 and 5),
        k_delta128_b4_fast + k_gdn_norm_gate_q8 (chained).
 References are numpy float64, written from the gfx1201 kernel semantics.
-Launch shapes are the gfx950 shapes (see notes/gdn.md).
+Launch shapes match gfx950 (see notes/gdn.md).
 """
 
 import os
@@ -19,17 +21,18 @@ from pathlib import Path
 
 import numpy as np
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[1] / "ktest"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ktest"))
 from ktest import Job, Kernarg
 
+HERE = Path(__file__).resolve().parent
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
+ACT_H1_OFF = 0x2A000000
 F32 = np.float32
 
 
 def kbin(name):
-    if name in ("k_qk_norm_rope", "k_gqa_gate_fast"):  # B8=1: the -DB8 builds (tok < 4 = half 0)
-        name += "_b8" * (os.environ.get("B8") == "1")
+    if os.environ.get("B8") == "1" and name in ("k_qk_norm_rope", "k_gqa_gate_fast"):
+        return (KB.parents[1] / "build" / f"{name}_b8.bin").read_bytes()
     return (KB / f"{name}.bin").read_bytes()
 
 
@@ -182,6 +185,15 @@ def build_a():
     kqr = j.blob(kbin("k_qk_norm_rope"))
     kg = j.blob(kbin("k_gqa_gate"))
     kgf = j.blob(kbin("k_gqa_gate_fast"))
+    wide = os.environ.get("B8") == "1"
+    if wide:
+        j.scratch(ACT_H1_OFF)
+        copier = j.blob((KB.parents[1] / "build" / "k_copy_f32.bin").read_bytes())
+
+    def copy(dst, src, size):
+        args = Kernarg().ptr(dst).ptr(src).u32(size // 4)
+        j.launch(copier, args, grid_x=((size + 4095) // 4096) * 256, block_x=256)
+
     C = 8192
     w = rng.normal(0, 0.5, (C, 4)).astype(F32)
     wo = j.buf(w)
@@ -236,10 +248,14 @@ def build_a():
     qno, kno = j.buf(qn), j.buf(kn)
     meta["qkr"] = []
     ref["qkr"] = []
-    for B, pos in ((1, 5), (1, 1500), (4, 2040)):
-        qfull = rng.normal(0, 2, (B, 16, 512)).astype(F32)
-        kin = rng.normal(0, 2, (B, 2, 256)).astype(F32)
-        vin = rng.normal(0, 2, (B, 2, 256)).astype(F32)
+    positions = [(1, 5), (1, 1500), (4, 2040)]
+    if wide:
+        positions.append((8, MS - 8))
+    for B, pos in positions:
+        source = np.random.default_rng(12018) if B == 8 else rng
+        qfull = source.normal(0, 2, (B, 16, 512)).astype(F32)
+        kin = source.normal(0, 2, (B, 2, 256)).astype(F32)
+        vin = source.normal(0, 2, (B, 2, 256)).astype(F32)
         qo, go = j.buf(B * 16 * 256 * 4), j.buf(B * 16 * 256 * 4)
         qfo, kio, vio = j.buf(qfull), j.buf(kin), j.buf(vin)
         kco, vco = j.buf(MS * 2 * 256 * 2), j.buf(MS * 2 * 256 * 2)
@@ -258,7 +274,14 @@ def build_a():
             .u32(LOG2_THETA)
         )
         grid = 18 * 256 if B == 1 else B * 32 * 256
+        if B == 8:
+            for target, values in ((qfo, qfull), (kio, kin), (vio, vin)):
+                size = values[4:].nbytes
+                copy(target + ACT_H1_OFF, target + size, size)
         j.launch(kqr, ka, grid_x=grid, block_x=256, lds=1024)
+        if B == 8:
+            for target in (qo, go):
+                copy(target + 4 * 16384, target + ACT_H1_OFF, 4 * 16384)
         lt = u2f(LOG2_THETA)
         rq = np.zeros((B, 16, 256))
         rq32 = np.zeros((B, 16, 256))
@@ -292,6 +315,9 @@ def build_a():
         ("k_gqa_gate", kg, 1, 77, True),
         ("k_gqa_gate", kg, 4, 130, True),
     ]
+    if wide:
+        copy(gws + ACT_H1_OFF, gws, 8 * 4)
+        cases.extend(("k_gqa_gate_fast_b8", kgf, 8, length, False) for length in (61, 1021, 2041))
     for name, kern, B, L, q8 in cases:
         Q = rng.normal(0, 1, (B, 16, 256)).astype(F32)
         G = rng.normal(0, 1, (B, 16, 256)).astype(F32)
@@ -306,11 +332,20 @@ def build_a():
             ka.ptr(gws)  # split-K workspace (counters zero)
         else:
             ka.u64(0)
+        if B == 8:
+            for target in (Qo, Go):
+                copy(target + ACT_H1_OFF, target + 4 * 16384, 4 * 16384)
         if kern == kgf:  # split-K: 32 chunk WGs of 512 per (token, kv head)
             j.launch(kern, ka, grid_x=B * 2 * 32 * 512, block_x=512, lds=40960)
         else:
             j.launch(kern, ka, grid_x=B * 16 * 64, block_x=64, lds=1024)
         meta["gqa"].append({"name": name, "B": B, "L": L, "q8": q8, "out": Oo, "q8o": Q8o})
+        if B == 8:
+            copy(Oo + 4 * 16384, Oo + ACT_H1_OFF, 4 * 16384)
+            counters = j.buf(np.full(16, 0xFFFFFFFF, np.uint32))
+            copy(counters, gws, 8 * 4)
+            copy(counters + 8 * 4, gws + ACT_H1_OFF, 8 * 4)
+            meta["gqa"][-1]["counters"] = counters
         Kr, Vr = (bf16f(bf16(Kc)), bf16f(bf16(Vc))) if kern == kgf else (Kc, Vc)
         ref["gqa"].append(
             ref_gqa(Q.astype(np.float64), Kr.astype(np.float64), Vr.astype(np.float64), G.astype(np.float64), L, B)
@@ -346,7 +381,9 @@ def check_a(out, meta, ref):
         kc = bf16f(Job.view(out, m["kc"], np.uint16, 2048 * 512))
         rkb = bf16f(bf16(rk.ravel()))
         print(f"  K_cache bf16 bitwise equal to RNE(ref): {np.mean((kc == rkb)[rkb != 0]) * 100:.3f} % (written rows)")
-        ok &= f32_check("K_cache bf16 (<= 1 ulp of RNE(ref))", kc, rkb, 5e-4, 2**-7)
+        atol, rtol = 5e-4, 2**-7
+        label = f"K_cache bf16 vs RNE(ref) (atol={atol:g}, rtol={rtol:g})"
+        ok &= f32_check(label, kc, rkb, atol, rtol)
         ok &= f32_check(
             "V_cache bf16 (bitwise RNE)",
             bf16f(Job.view(out, m["vc"], np.uint16, 2048 * 512)),
@@ -363,6 +400,10 @@ def check_a(out, meta, ref):
             ok &= f32_check("F32 out untouched", Job.view(out, m["out"], F32, B * 4096), np.zeros(B * 4096), 0, 0)
         else:
             ok &= f32_check("out", Job.view(out, m["out"], F32, B * 4096), r, 2e-5, 1e-4)
+        if B == 8:
+            reset = bool(np.all(Job.view(out, m["counters"], np.uint32, 16) == 0))
+            print(f"  both halves' counters reset: {'PASS' if reset else 'FAIL'}")
+            ok &= reset
     return ok
 
 
@@ -390,7 +431,9 @@ def build_d():
     ssm_norm = rng.uniform(0.5, 1.5, 128).astype(F32)
     dto, sao, sno = j.buf(dt_bias), j.buf(ssm_a), j.buf(ssm_norm)
     SZ = 32 * 128 * 128
-    p64 = lambda a: a.astype(np.float64)
+
+    def p64(values):
+        return values.astype(np.float64)
 
     # k_delta128: 3 chained steps on one state
     S0 = rng.normal(0, 0.05, (32, 128, 128)).astype(F32)

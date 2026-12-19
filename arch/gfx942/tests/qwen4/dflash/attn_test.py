@@ -1,4 +1,4 @@
-"""attn_test.py - GPU tests of k_df_kv_ring and k_df_attn (DFlash2 drafter).
+"""attn_test.py - GPU tests of k_df_kv_ring, k_df_attn and k_df_attn_v3 (DFlash2 drafter).
 Reference: float64 numpy of verify_dflash2_ref.py (rmsnorm eps 1e-6, NeoX RoPE
 theta 1e7 over 128 dims, GQA 16/2, scale 1/sqrt(128), causal block).
 
@@ -22,6 +22,8 @@ RING_SZ = 2 << 20  # layer stride (bf16 ring uses 512 KiB)
 SENT = np.uint16(0xDEAD)
 RING_CASES = [(5, 1), (2044, 5), (99995, 8)]  # pos0, n
 ATT_CASES = [(0, 0), (99, 100), (5, 42), (1900, 2200), (3000, 5048), (99700, 100000)]
+ATT_CASES += [(1900, 1900 + length) for length in (640, 641, 1024, 1152, 1153, 2047)]
+ATT_CASES += [(length - 2048, length) for length in (0, 1, 639, 641, 1153)]
 T_LENS = [0, 64, 512, 2048]
 
 
@@ -85,7 +87,7 @@ def ref_attn(I, qkv, rb, re):
     q = rope(rms(q64[:, :2048].reshape(8, 16, 128), I["qn"]), (re + np.arange(8))[:, None])
     kb = rope(rms(q64[:, 2048:2304].reshape(8, 2, 128), I["kn"]), (re + np.arange(8))[:, None])
     vb = q64[:, 2304:2560].reshape(8, 2, 128)
-    slots = np.arange(rb, re) & 2047
+    slots = np.arange(max(0, rb), re) & 2047
     kr, vr = unbf16(I["kr"][slots]).astype(np.float64), unbf16(I["vr"][slots]).astype(np.float64)
     for b in range(8):
         K = np.concatenate([kr, kb[: b + 1]], 0)
@@ -102,6 +104,8 @@ def build():
     j = Job()
     kring = j.blob((KB / "k_df_kv_ring.bin").read_bytes())
     katt = j.blob((KB / "k_df_attn.bin").read_bytes())
+    hybrid = j.blob((KB / "k_df_attn_v3.bin").read_bytes())
+    scratch = j.buf(0x108000)
     sent = np.full(5 * RING_SZ // 2, SENT, np.uint16)
     rk, rv = j.buf(sent), j.buf(sent)
     kn5 = j.buf(I["kn5"])
@@ -111,12 +115,16 @@ def build():
     kr, vr, qn, kn = j.buf(I["kr"]), j.buf(I["vr"]), j.buf(I["qn"]), j.buf(I["kn"])
     outs = []
     for (rb, re), qkv in zip(ATT_CASES, I["qkv"]):
-        o = j.buf(np.full(8 * 2560 + 64, 0xFF, np.uint8))
-        ka = Kernarg().ptr(o).ptr(j.buf(qkv)).ptr(kr).ptr(vr).ptr(qn).ptr(kn).u32(rb).u32(re)
-        j.launch(katt, ka, grid_x=128 * 512, block_x=512, lds=17472)
-        outs.append(o)
+        buf = j.buf(qkv)
+        for kernel, groups, lds in ((katt, 128, 17472), (hybrid, 256, 48128)):
+            output = j.buf(np.full(8 * 2560 + 64, 0xFF, np.uint8))
+            ka = Kernarg().ptr(output).ptr(buf).ptr(kr).ptr(vr).ptr(qn).ptr(kn).u32(rb).u32(re)
+            if kernel == hybrid:
+                ka.ptr(scratch)
+            j.launch(kernel, ka, grid_x=groups * 512, block_x=512, lds=lds)
+            outs.append(output)
     j.write(JOBS / "attn" / "job.bin")
-    np.save(JOBS / "attn" / "offs.npy", np.array([rk, rv] + outs, dtype=np.int64))
+    np.save(JOBS / "attn" / "offs.npy", np.array([rk, rv, scratch] + outs, dtype=np.int64))
     # timing jobs
     for L in T_LENS:
         t = Job()
@@ -197,21 +205,26 @@ def check():
     )
     print(f"ring untouched slots keep sentinel: {un}")
     ok &= bool(un)
-    for (rb, re), qkv, o in zip(ATT_CASES, I["qkv"], offs[2:]):
+    reset = not Job.view(out, offs[2], np.uint32, 1024).any()
+    print(f"hybrid split counters reset: {reset}")
+    ok &= reset
+    for (rb, re), qkv, outputs in zip(ATT_CASES, I["qkv"], offs[3:].reshape(len(ATT_CASES), 2)):
         ref = ref_attn(I, qkv, rb, re)
-        d, s, q = deq_q8_1(out[o : o + 8 * 2560], 8 * 64)
-        got = (q * d[:, None]).reshape(8, 2048)
         rd, rq = q8_1(ref)
-        qmis = int(np.sum(np.abs(q - rq) > 1)), int(np.sum(q != rq))
-        srel = np.abs(s - d * q.sum(1)).max()
-        guard = out[o + 8 * 2560 : o + 8 * 2560 + 64] == b"\xff" * 64
-        e = np.abs(got - ref).max()
-        c = cos(got, ref)
-        drel = np.abs(d - rd).max() / rd.max()
-        print(
-            f"attn L={re - rb:4d} (ring {rb}..{re}): deq max_abs={e:.2e} cos={c:.7f} | q mism >1: {qmis[0]}, !=: {qmis[1]}/16384 | d rel={drel:.1e} s err={srel:.1e} guard={guard}"
-        )
-        ok &= c > 0.9999 and qmis[0] == 0 and guard
+        for name, offset in zip(("attn", "attn_v3"), outputs):
+            scales, sums, codes = deq_q8_1(out[offset : offset + 8 * 2560], 8 * 64)
+            got = (codes * scales[:, None]).reshape(8, 2048)
+            qmis = int(np.sum(np.abs(codes - rq) > 1)), int(np.sum(codes != rq))
+            srel = np.abs(sums - scales * codes.sum(1)).max()
+            guard = out[offset + 8 * 2560 : offset + 8 * 2560 + 64] == b"\xff" * 64
+            err = np.abs(got - ref).max()
+            cosine = cos(got, ref)
+            drel = np.abs(scales - rd).max() / rd.max()
+            print(
+                f"{name} L={re - max(0, rb):4d} (ring {rb}..{re}): deq max_abs={err:.2e} cos={cosine:.7f} | "
+                f"q mism >1: {qmis[0]}, !=: {qmis[1]}/16384 | d rel={drel:.1e} s err={srel:.1e} guard={guard}"
+            )
+            ok &= cosine > 0.9999 and qmis[0] == 0 and guard
     for L in T_LENS + ["ring"]:
         p = JOBS / f"attn_t{L}" / "wall.txt"
         if p.exists():
@@ -220,6 +233,8 @@ def check():
                 f"time {'k_df_kv_ring n=8' if L == 'ring' else 'k_df_attn L=' + str(L)}: {ns / 20 / 1000:.2f} us per call (20 queued)"
             )
     print("PASS" if ok else "FAIL")
+    if not ok:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

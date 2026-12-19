@@ -32,9 +32,8 @@ Q4 = HERE.parents[1] / "engines" / "qwen4"
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
 sys.path.insert(0, str(HERE / "moe"))
 sys.path.insert(0, str(HERE))
-from fp8_test import F8, acts, bf16_rne, gen_w, quant, silu
+from fp8_test import F8, acts, bf16_rne, dedup_b4, gen_w, quant, silu
 from ktest import Job, Kernarg
-from ktest_moe_fp8_b8 import dedup_b4, dedup_b8
 
 OUT_DIR = HERE / "moe_b8_out"
 JOB_CHK = OUT_DIR / "job_ffn_chk"
@@ -74,7 +73,7 @@ def gen_rtr_weights(pool, rng):
 def build_check():
     rng = np.random.default_rng(20261215)
     j = Job()
-    kffn = j.blob((OUT_DIR / "k_ffn_fp8_b8.bin").read_bytes())
+    kffn = j.blob((KB_BASE / "k_ffn_fp8_b8.bin").read_bytes())
     kgd4 = j.blob((KB_BASE / "k_moe_gudn_fp8.bin").read_bytes())
 
     NE = 65
@@ -97,7 +96,7 @@ def build_check():
     bar_ctr = j.buf(np.zeros(4096 // 4, np.uint32))
     bar_ctr_b4 = j.buf(np.zeros(4096 // 4, np.uint32))
 
-    # 6 test cases exercising:
+    # Exercise both atomic-last paths as well as the direct U >= 49 path.
     #   (pool, fused_mode, use_halves) -> U<=32 K-split AND U>32 1-wave, contig AND halves, sep AND fused!
     specs = [
         (24, False, False),  # U <= 32 (K-split!), separate outputs, contiguous
@@ -106,15 +105,20 @@ def build_check():
         (28, True, True),  # U <= 32 (K-split!), fused residual,  B8_HALVES
         (60, False, True),  # high U (~48-55),   separate outputs, B8_HALVES
         (64, True, False),  # high U (~50-60),   fused residual,   contiguous
+        (None, True, True),
     ]
 
     cases = []
     for idx, (pool, fused, use_halves) in enumerate(specs):
-        w_rtr = gen_rtr_weights(pool, rng)
-        w_rtr_o = j.buf(w_rtr)
-
+        w_rtr = gen_rtr_weights(pool, rng) if pool is not None else None
         x = acts(8, EMBD, rng)
         x[:, 0] = 5.0  # guarantees rows >= pool have logit ~ -50 -> never picked!
+        if pool is None:
+            targets = np.zeros((8, NEXP), dtype=np.float64)
+            for token in range(8):
+                targets[token, token * 8 : token * 8 + 8] = np.arange(9, 1, -1)
+            w_rtr = f32_to_bf16_u16((np.linalg.pinv(bf16_rne(x).astype(np.float64)) @ targets).T)
+        w_rtr_o = j.buf(w_rtr)
 
         if not use_halves:
             x_off = j.buf(x)
@@ -171,7 +175,9 @@ def build_check():
         ids_ref = np.argsort(-probs, axis=-1)[:, :8].astype(np.uint32)
         tw_ref = np.take_along_axis(probs, ids_ref, axis=-1)
         tw_ref = (tw_ref / tw_ref.sum(-1, keepdims=True)).astype(np.float32)
-        _, _, _, nu_r = dedup_b8(ids_ref)
+        nu_r = np.unique(ids_ref).size
+        if pool is None:
+            assert nu_r == 64
 
         shg_ref = xb64 @ bf16_u16_to_f64(w_shg).T
         shu_ref = xb64 @ bf16_u16_to_f64(w_shu).T
@@ -282,6 +288,9 @@ def check():
         got_ids = Job.view(out, scr + 0x18400, np.uint32, 64).reshape(8, 8)
         ids_ok = bool((got_ids == meta[p + "ids_ref"]).all())
         u_ok = got_u == int(meta[p + "nu_r"])
+        counts = Job.view(out, scr + 0x2000, np.uint32, 1024)[::4]
+        active = 4 * got_u if got_u < 49 else 0
+        assert np.count_nonzero(counts == 8) == active and np.count_nonzero(counts) == active, nm
 
         if not fused:
             sh_base = int(meta[p + "out_sh_off"])
@@ -324,7 +333,7 @@ def build_time(reps):
     """
     rng = np.random.default_rng(11)
     j = Job()
-    kffn_nt = j.blob((OUT_DIR / "k_ffn_fp8_b8.bin").read_bytes())
+    kffn_nt = j.blob((KB_BASE / "k_ffn_fp8_b8.bin").read_bytes())
     kffn_c0 = j.blob((OUT_DIR / "k_ffn_fp8_b8_c0.bin").read_bytes())
 
     # Baseline kernels from build/
@@ -376,7 +385,7 @@ def build_time(reps):
             ids = np.argsort(-logits, axis=-1)[:, :8].astype(np.uint32)
             a0, m0, s0, nu0 = dedup_b4(ids[:4])
             a1, m1, s1, nu1 = dedup_b4(ids[4:])
-            _, _, _, nu8 = dedup_b8(ids)
+            nu8 = np.unique(ids).size
             rtr_mats[p].append(
                 (j.buf(wr), j.buf(a0), j.buf(m0), j.buf(s0), nu0, j.buf(a1), j.buf(m1), j.buf(s1), nu1, nu8)
             )

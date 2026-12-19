@@ -71,6 +71,7 @@ class Chain:
                 "k_df_gemv_q8_b8",
                 "k_df_norm",
                 "k_df_conv0",
+                "k_df_tapcopy",
                 "k_df_attn",
                 "k_df_kv_ring",
                 "k_quant_q8_1",
@@ -113,7 +114,7 @@ def unit_build():
     rng = np.random.default_rng(11)
     j = Job()
     c = Chain(j)
-    meta = {"gemv": [], "norm": [], "conv": []}
+    meta = {"gemv": [], "norm": [], "conv": [], "taps": []}
     for M, K, nt, M1 in [
         (2560, 2048, 8, None),
         (300, 10240, 5, None),
@@ -158,6 +159,18 @@ def unit_build():
     X, Dyn, Base, Yq = j.buf(x), j.buf(dyn), j.buf(base), j.buf(8 * 2560 + 64)
     c.conv0(Yq, X, Dyn, Base)
     meta["conv"].append((x, dyn, base, Yq))
+    for rows, start_row, column, half in [(1, 7, 4, 0), (4, 2, 0, 0), (8, 0, 2, 0), (8, 0, 3, 6)]:
+        source = rng.integers(0, 1 << 32, size=(10, 2048), dtype=np.uint32)
+        expected = np.full((8, 5, 2048), 0xDEADBEEF, np.uint32)
+        dest = j.buf(expected)
+        offset = (start_row * 5 + column) * 8192
+        args = Kernarg().ptr(dest + offset).ptr(j.buf(source)).u32(40960).u32(8192).u64(half * 8192)
+        c.L("k_df_tapcopy", args, rows * 512, 256)
+        indices = np.arange(rows)
+        if half:
+            indices = (indices & 3) + (indices >> 2) * half
+        expected[start_row : start_row + rows, column] = source[indices]
+        meta["taps"].append((dest, rows, half, expected))
     j.write(JOBS / "df_unit" / "job.bin")
     np.save(JOBS / "df_unit" / "meta.npy", np.array([meta], dtype=object), allow_pickle=True)
     print("unit job written:", c.n, "launches")
@@ -213,7 +226,14 @@ def unit_check():
         good = cos(gy, y) > 0.9999
         ok &= good
         print(f"conv0: cos {cos(gy, y):.7f} max abs {np.abs(gy - y).max():.2e} {'PASS' if good else 'FAIL'}")
+    for dest, rows, half, expected in meta["taps"]:
+        got = Job.view(out, dest, np.uint32, expected.size).reshape(expected.shape)
+        good = np.array_equal(got, expected)
+        print(f"tapcopy rows={rows} half={half} including untouched columns: {'PASS' if good else 'FAIL'}")
+        ok &= good
     print("UNIT", "PASS" if ok else "FAIL")
+    if not ok:
+        raise SystemExit(1)
 
 
 # ------------------------------------------------------------------ drafter step
@@ -348,7 +368,7 @@ def enq_draft(c, S, Wb, o, ring_end, V, Hd, PCB, SCB, absorb=None):
         Kernarg().ptr(S["OUT"]).ptr(S["ANCH"]).ptr(S["HP"]).ptr(S["TI"]).ptr(S["TV"]).ptr(PCB).ptr(SCB).u32(V),
         64,
         64,
-        124992,
+        9920,
     )
 
 
@@ -417,7 +437,7 @@ def e2e_build():
         Skeys=np.array(sorted(S)),
         seed=5,
     )
-    print("e2e job:", c.n + len(chunks), "launches, image", len(j.img) >> 20, "MiB")
+    print("e2e job:", len(j.launches), "launches, image", len(j.img) >> 20, "MiB")
 
 
 def enq_absorb_from_q(c, S, Wb, o, pos0, n):
@@ -488,6 +508,12 @@ def e2e_check():
     lg = xf[1:].astype(np.float64) @ hdeq.T.astype(np.float64)
     gti = Job.view(out, S["TI"], np.uint32, 7 * 16).reshape(7, 16)
     gtv = Job.view(out, S["TV"], np.float32, 7 * 16).reshape(7, 16)
+    logits = Job.view(out, S["LOG"], np.float32, 7 * V).reshape(7, V)
+    if not np.isfinite(logits).all():
+        raise ValueError("non-finite draft logits")
+    ranked = np.argsort(-logits, axis=1, kind="stable")[:, :16]
+    np.testing.assert_array_equal(gti, ranked)
+    np.testing.assert_array_equal(gtv, np.take_along_axis(logits, ranked, axis=1))
     rti = np.array([np.lexsort((np.arange(V), -lg[r]))[:16] for r in range(7)])
     same = sum(len(set(gti[r]) & set(rti[r])) for r in range(7))
     top1 = sum(int(gti[r, 0] == rti[r, 0]) for r in range(7))
@@ -503,6 +529,11 @@ def e2e_check():
     gpu_inputs_toks, _ = ref_walk(1234, ghp, gti, gtv, cbu[0], cbu[1], V)
     print("draft tokens GPU          :", list(gout))
     print("CPU walk on GPU inputs    :", gpu_inputs_toks, "bit-exact" if list(gout) == gpu_inputs_toks else "MISMATCH")
+    np.testing.assert_array_equal(gout, gpu_inputs_toks)
+    if not (cos(gk, rk) > 0.9999 and cos(gv, rv) > 0.9999):
+        raise ValueError("KV ring diverged from the unquantized reference")
+    if not (cos(gx[1:], xf[1:]) > 0.99 and cos(ghp[1:], hp[1:]) > 0.99):
+        raise ValueError("five-layer Q8_1 draft diverged from the unquantized reference")
     print(
         "f32 reference pipeline    :", ref_toks, f"agree {sum(int(a == b) for a, b in zip(gout[1:], ref_toks[1:]))}/7"
     )
@@ -522,6 +553,7 @@ def e2e_check():
             f"vs BF16 weights: Q8_0 weight cos min {min(wc):.6f}; x_final cos GPU {cos(gx[1:], xb[1:]):.6f}"
             f" (f32 Q8_0 ref {cos(xf[1:], xb[1:]):.6f}); hp cos GPU {cos(ghp[1:], hb[1:]):.6f}"
         )
+    print("E2E PASS")
 
 
 def time_build(n_acc=8, ring=512, reps=20):

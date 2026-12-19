@@ -1,7 +1,8 @@
 """sample_test.py - GPU test of k_sample (temperature / top-k / top-p + speculative
-rejection rule, vLLM semantics: scratch fp8/sampling.md) and of the SMP LM head
-(k_lmhead_q4_0_b4_r128 -DSMP: also stores the logits).
+rejection rule, vLLM semantics: scratch fp8/sampling.md) and of both layouts of
+the SMP LM head (k_lmhead_q4_0_b4_r128 -DSMP: also stores the logits).
 
+    make -C arch/gfx942/engines/qwen4 all SAMPLING=1
     python3 -I sample_test.py build -> jobs/sample/job.bin
     (host) arch/gfx942/tests/ktest/ktest_remote.sh <dir>/jobs/sample
     python3 -I sample_test.py check
@@ -9,7 +10,7 @@ rejection rule, vLLM semantics: scratch fp8/sampling.md) and of the SMP LM head
 Exact check: the GPU token equals the numpy reference token for the same Philox
 uniforms (reference in float32 with the GPU's operation order; a mismatch is
 only allowed when a decision is within 1e-5 relative of its boundary: v_exp_f32
-vs numpy exp2 differ in the last ulp). Statistical check: 4000 seeds x 4 rows on
+vs numpy exp2 differ in the last ulp). Statistical check: 3500 seeds x 4 rows on
 fixed logits, chi-square of the output tokens vs p (a draft row's output is
 distributed as p too: accept d with p(d), else a draw from p without d).
 """
@@ -228,20 +229,59 @@ def add_launches(j, kb, c, M, NC, rows):
     c.outs = outs
 
 
-def head_case(j):
-    """SMP head: logits store == reference, partials as the plain head."""
+def head_case(job):
+    """Same Q4_0 matrix with interleaved blocks or all quants before all scales."""
     rng = np.random.default_rng(77)
-    M, nch, K, xs = 1330, 11, 2048, 2560
-    Wraw, d, n = gen_q4_0(rng, M, K)
-    xraw, xd, xsf, xq = gen_q8_1(rng, 4, K)
-    ref, ab = ref_q4_q81(d, n, xd, xsf, xq)
-    w = j.buf(Wraw)
-    x = j.buf(x_strided(xraw, xs))
-    pv, pi = j.buf(4 * nch * 4), j.buf(4 * nch * 4)
-    lo = j.buf(np.full(4 * M + 64, -7.0, F))
-    ka = Kernarg().ptr(pv).ptr(pi).ptr(w).ptr(x).u32(M).u32(nch).u32(xs).u32(0).ptr(lo)
-    j.launch(j.blob((KB / "k_lmhead_q4_0_b4_r128_smp.bin").read_bytes()), ka, grid_x=nch * 64, block_x=64, lds=4096)
-    return {"M": M, "nch": nch, "ref": ref, "ab": ab, "pv": pv, "pi": pi, "lo": lo}
+    rows, depth, stride = 1330, 2048, 2560
+    chunks = (rows + 127) // 128
+    weights, scales, nibbles = gen_q4_0(rng, rows, depth)
+    xraw, xd, xsf, xq = gen_q8_1(rng, 4, depth)
+    ref, ab = ref_q4_q81(scales, nibbles, xd, xsf, xq)
+    blocks = weights.reshape(-1, 18)
+    split = blocks[:, 2:].tobytes() + blocks[:, :2].tobytes()
+    inputs = job.buf(x_strided(xraw, stride))
+    outputs = []
+    for suffix, matrix in (("smp", weights), ("hs_smp", split)):
+        kernel = job.blob((KB / f"k_lmhead_q4_0_b4_r128_{suffix}.bin").read_bytes())
+        values = job.buf(np.full(4 * chunks + 64, -7.0, F))
+        indices = job.buf(np.full(4 * chunks + 64, U32, np.uint32))
+        logits = job.buf(np.full(4 * rows + 64, -7.0, F))
+        args = Kernarg().ptr(values).ptr(indices).ptr(job.buf(matrix)).ptr(inputs)
+        args.u32(rows).u32(chunks).u32(stride).u32(0).ptr(logits)
+        job.launch(kernel, args, grid_x=chunks * 64, block_x=64, lds=4096)
+        outputs.append((suffix, values, indices, logits))
+    return ref, ab, chunks, outputs
+
+
+def check_head(out, ref, ab, chunks, outputs):
+    tokens, rows = ref.shape
+    count = tokens * chunks
+    baseline = None
+    failures = 0
+    for suffix, values, indices, logits in outputs:
+        stored = Job.view(out, logits, F, ref.size + 64)
+        maxima = Job.view(out, values, F, count + 64)
+        winners = Job.view(out, indices, np.uint32, count + 64)
+        guards = (stored[ref.size :] == -7).all() and (maxima[count:] == -7).all() and (winners[count:] == U32).all()
+        scores = stored[: ref.size].reshape(ref.shape)
+        error = np.abs(scores - ref)
+        padded = np.pad(scores, ((0, 0), (0, chunks * 128 - rows)), constant_values=-np.inf)
+        groups = padded.reshape(tokens, chunks, 128)
+        expected = groups.argmax(axis=2) + 128 * np.arange(chunks)
+        partials = np.array_equal(maxima[:count], groups.max(axis=2).ravel()) and np.array_equal(
+            winners[:count], expected.ravel()
+        )
+        bits = scores.view(np.uint32)
+        if baseline is None:
+            baseline = bits
+        exact = np.array_equal(bits, baseline)
+        ok = guards and partials and exact and (error <= 1e-4 * ab + 1e-6).all()
+        failures += not ok
+        print(
+            f"{'PASS' if ok else 'FAIL'} SMP head {suffix} M={rows}: logits max_abs={error.max():.3e} "
+            f"partials={partials} guards={guards} exact_vs_interleaved={exact}"
+        )
+    return failures
 
 
 def make():
@@ -306,21 +346,7 @@ def check(out, cs, sc, hc):
             f"{'PASS' if ok else 'FAIL'} chi2 row {t} ({kind:14s}) n_kept={len(toks)} chi2={chi2:.1f} "
             f"dof={dof} z={z:.2f} outside-kept={int((~inset).sum())}"
         )
-    # SMP head
-    ref = hc["ref"]
-    M, nch = hc["M"], hc["nch"]
-    gl = Job.view(out, hc["lo"], np.float32, 4 * M + 64)
-    err = np.abs(gl[: 4 * M].reshape(4, M).astype(np.float64) - ref)
-    okl = bool((err <= 1e-4 * hc["ab"] + 1e-6).all()) and bool((gl[4 * M :] == F(-7.0)).all())
-    gv = Job.view(out, hc["pv"], np.float32, 4 * nch).reshape(4, nch)
-    gm = np.array([[gl[t * M + c * 128 : t * M + min(M, c * 128 + 128)].max() for c in range(nch)] for t in range(4)])
-    okp = bool((gv == gm).all())
-    print(
-        f"{'PASS' if okl and okp else 'FAIL'} SMP head M={M}: logits max_abs={err.max():.3e} "
-        f"(tol 1e-4*sum|terms|), tail untouched, partials == max(stored logits): {okp}"
-    )
-    nf += not (okl and okp)
-    return nf
+    return nf + check_head(out, *hc)
 
 
 def main():

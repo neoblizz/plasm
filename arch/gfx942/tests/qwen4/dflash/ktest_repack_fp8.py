@@ -14,22 +14,22 @@ sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 from ktest import Job, Kernarg
 
 
-def build_e4m3fn_table():
+def build_e4m3fnuz_table():
     vals = np.zeros(256, np.float32)
     for b in range(256):
         s = -1.0 if (b & 0x80) else 1.0
         e = (b >> 3) & 0xF
         m = b & 0x7
-        if e == 15 and m == 7:
+        if b == 0x80:
             vals[b] = np.nan
         elif e == 0:
-            vals[b] = s * (m / 8.0) * (2.0**-6)
+            vals[b] = s * (m / 8.0) * (2.0**-7)
         else:
-            vals[b] = s * (1.0 + m / 8.0) * (2.0 ** (e - 7))
+            vals[b] = s * (1.0 + m / 8.0) * (2.0 ** (e - 8))
     return vals
 
 
-E4M3_LUT = build_e4m3fn_table()
+E4M3_LUT = build_e4m3fnuz_table()
 
 
 def unpack_w_fp8(w_fp8_bytes, w_scale_u16, M, K=2048):
@@ -57,6 +57,7 @@ def build_corr(out_dir: Path, kbin: Path):
     W[1, 37] = 12.5
     W[2, :] = -np.abs(W[2, :])
     W[3, :] *= 1e-7
+    W[4, :] = np.tile(np.concatenate([E4M3_LUT[:128], -E4M3_LUT[:128]]), K // 256) * (2.0**-12)
     W_u32 = (W.view(np.uint32) + 0x7FFF + ((W.view(np.uint32) >> 16) & 1)) & 0xFFFF0000
     W_bf16_u16 = (W_u32 >> 16).astype(np.uint16)
     W_bf16 = W_u32.view(np.float32)
@@ -78,26 +79,31 @@ def check_corr(out_dir: Path):
     out = (out_dir / "out_corr.bin").read_bytes()
     w_fp8 = Job.view(out, b_fp8, np.uint8, M * K)
     w_sc = Job.view(out, b_sc, np.uint16, M * 16)
-    w_deq, _fp8_row, sc_f32 = unpack_w_fp8(w_fp8, w_sc, M, K)
+    w_deq, fp8_row, sc_f32 = unpack_w_fp8(w_fp8, w_sc, M, K)
     assert np.all(np.isfinite(w_deq)), "NaN/Inf in dequantized FP8 weights!"
+    codes = np.tile(np.arange(256, dtype=np.uint8), K // 256)
+    codes[codes == 0x80] = 0
+    np.testing.assert_array_equal(fp8_row[4], codes)
 
     # Check exact BF16 ceiling scale match
     amax = np.max(np.abs(W_bf16.reshape(M, 16, 128)), axis=2)
-    s_ref = np.maximum(amax, np.float32(1e-10)) * np.float32(1.0 / 448.0)
+    s_ref = np.maximum(amax, np.float32(1e-10)) * np.float32(1.0 / 240.0)
     s_ref_bf16 = ((s_ref.view(np.uint32) + 0xFFFF) & 0xFFFF0000).view(np.float32)
     sc_diff = float(np.max(np.abs(sc_f32 - s_ref_bf16)))
 
     # Check reconstruction error vs W_bf16
     diff = np.abs(w_deq - W_bf16)
-    rel_l2 = float(np.linalg.norm(w_deq - W_bf16) / np.linalg.norm(W_bf16))
-    cos = float(np.sum(w_deq * W_bf16) / (np.linalg.norm(w_deq) * np.linalg.norm(W_bf16)))
+    orig = W_bf16.astype(np.float64)
+    restored = w_deq.astype(np.float64)
+    rel_l2 = np.linalg.norm(restored - orig) / np.linalg.norm(orig)
+    cos = np.sum(restored * orig) / (np.linalg.norm(restored) * np.linalg.norm(orig))
     # Check zero row exact zero
     z_max = float(np.max(np.abs(w_deq[0])))
     print(f"  scale_max_abs_diff = {sc_diff:.3e}")
     print(
         f"  deq_rel_l2         = {rel_l2:.5f}  cos = {cos:.6f}  max_abs = {float(diff.max()):.4e}  row0_max = {z_max:.3e}"
     )
-    ok = (sc_diff <= 1e-6) and (cos > 0.999) and (z_max == 0.0)
+    ok = (sc_diff == 0.0) and (cos > 0.999) and (z_max == 0.0)
     print("REPACK PASS" if ok else "REPACK FAIL")
     sys.exit(0 if ok else 1)
 

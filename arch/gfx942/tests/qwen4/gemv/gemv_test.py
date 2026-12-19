@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gemv_test.py - ktest GPU tests for the gfx950 qwen4 gemv group.
+"""gemv_test.py - ktest GPU tests for the gfx942 qwen4 gemv group.
 
   python3 gemv_test.py build <job> [case-prefix ...]   -> jobs/<job>/job.bin
   (host)  arch/gfx942/tests/ktest/ktest_remote.sh test/gemv/jobs/<job>
@@ -18,11 +18,12 @@ from pathlib import Path
 
 import numpy as np
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[1] / "ktest"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ktest"))
 from ktest import Job, Kernarg
 
+HERE = Path(__file__).resolve().parent
 KDIR = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
+ENGINE_BUILD = KDIR.parents[1] / "build"
 NEG_BIG = np.frombuffer(np.uint32(0xF1000000).tobytes(), np.float32)[0]  # -2^99
 
 
@@ -133,7 +134,8 @@ class Ctx:
 
     def k(self, name):
         if name not in self.kern:
-            self.kern[name] = self.j.blob((KDIR / f"{name}.bin").read_bytes())
+            directory = ENGINE_BUILD if "_b8" in name or name.endswith("_hs") or name == "k_copy_f32" else KDIR
+            self.kern[name] = self.j.blob((directory / f"{name}.bin").read_bytes())
         return self.kern[name]
 
     def out(self, nbytes, guard=256):
@@ -230,6 +232,26 @@ def x_strided(raw, xs):
     return buf
 
 
+def split_gemv(ctx, kname, weights, inputs, cols, ys, xs, ref, absum, *, grid, block=64, lds=0):
+    """B8 GEMVs with explicit x1/y1 pointers. Interleave inputs and guarded outputs, not adjacent halves."""
+    rows = ref.shape[1]
+    weight = ctx.inp(weights)
+    x0 = ctx.inp(x_strided(inputs[:4], xs))
+    y0 = ctx.out(4 * ys)
+    x1 = ctx.inp(x_strided(inputs[4:], xs))
+    y1 = ctx.out(4 * ys)
+    args = Kernarg().ptr(y0).ptr(weight).ptr(x0).u32(rows).u32(cols).u32(ys).u32(xs)
+    args.u32(4 if kname == "k_gemv_bf16_b8" else 8).at(0x30).ptr(x1).ptr(y1)
+    ctx.j.launch(ctx.k(kname), args, grid_x=grid, block_x=block, lds=lds)
+
+    def check(out):
+        got = np.vstack([read_y(out, offset, 4, rows, ys) for offset in (y0, y1)])
+        guards = all(y_untouched_ok(out, offset, 4, rows, ys) for offset in (y0, y1))
+        return cmp_float(f"{kname} M={rows} K={cols} n_tok=8", got, ref, absum, guards)
+
+    return check
+
+
 def bf16_round(a):
     u = a.astype(np.float32).view(np.uint32)
     u = ((u + 0x8000) >> 16).astype(np.uint16)
@@ -251,6 +273,8 @@ def mk_dense(kname, fmt, M, K, n_tok, ys, xs, seed):
         x = rng.standard_normal((T, K)).astype(np.float32)
         ref = x.astype(np.float64) @ W.astype(np.float64).T
         ab = np.abs(x.astype(np.float64)) @ np.abs(W.astype(np.float64)).T
+        if kname == "k_gemv_bf16_b8":
+            return split_gemv(c, kname, wraw, x.view(np.uint8), K, ys, xs, ref, ab, grid=M * 64)
         w = c.inp(wraw)
         xo = c.inp(x_strided(x.view(np.uint8).reshape(T, K * 4), xs))
         ysb = ys if n_tok else M * 4
@@ -343,12 +367,15 @@ def mk_batched(kname, fmt, M, K, n_tok, ys, xs, seed, grid_mul=64, block=64, lds
             ref, ab = ref_q8_q81(Wdeq, xd, xq)
         else:
             ref, ab = ref_q4_q81(d, n, xd, xsf, xq)
+        if kname in ("k_gemv_q4_0_b8_lx", "k_gemv_q8_b8_fast"):
+            return split_gemv(c, kname, Wraw, xraw, K, ys, xs, ref, ab, grid=grid or M * grid_mul, block=block, lds=lds)
         w = c.inp(Wraw)
         x = c.inp(x_strided(xraw, xs))
         y = c.out(n_tok * ys)
+        ka = Kernarg().ptr(y).ptr(w).ptr(x).u32(M).u32(K).u32(ys).u32(xs).u32(n_tok if kn_tok is None else kn_tok)
         c.j.launch(
             c.k(kname),
-            Kernarg().ptr(y).ptr(w).ptr(x).u32(M).u32(K).u32(ys).u32(xs).u32(n_tok if kn_tok is None else kn_tok),
+            ka,
             grid_x=grid or M * grid_mul,
             block_x=block,
             lds=lds,
@@ -542,7 +569,7 @@ case("argmax_partials/100x6t")(mk_argmax_partials(100, 6, 1, 1604))
 
 
 def mk_lmhead(B, M, n_chunks, xs, seed):
-    kname = "k_lmhead_q4_0_b4_r128" if B == 4 else "k_lmhead_q4_0_b1_r128"
+    kname = {1: "k_lmhead_q4_0_b1_r128", 4: "k_lmhead_q4_0_b4_r128", 8: "k_lmhead_q4_0_b4_r128_b8"}[B]
     K = 2048
 
     def f(c):
@@ -555,8 +582,22 @@ def mk_lmhead(B, M, n_chunks, xs, seed):
         pv = c.out(B * n_chunks * 4)
         pi = c.out(B * n_chunks * 4)
         ka = Kernarg().ptr(pv).ptr(pi).ptr(w).ptr(x).u32(M).u32(n_chunks)
-        ka = ka.u32(xs).u32(0) if B == 4 else ka.u64(0)
-        c.j.launch(c.k(kname), ka, grid_x=n_chunks * 64, block_x=64, lds=4096 if B == 4 else 1024)
+        ka = ka.u32(xs).u32(0) if B > 1 else ka.u64(0)
+        groups = n_chunks
+        if B == 8:
+            half_offset = 0x2A000000
+            c.j.scratch(half_offset)
+
+            def copy(dst, src, size):
+                args = Kernarg().ptr(dst).ptr(src).u32(size // 4)
+                c.j.launch(c.k("k_copy_f32"), args, grid_x=((size + 4095) // 4096) * 256, block_x=256)
+
+            copy(x + half_offset, x + 4 * xs, 4 * xs)
+            groups = 16 * ((n_chunks + 7) // 8)
+        c.j.launch(c.k(kname), ka, grid_x=groups * 64, block_x=64, lds=4096 if B > 1 else 1024)
+        if B == 8:
+            for output in (pv, pi):
+                copy(output + 16 * n_chunks, output + half_offset, 16 * n_chunks)
 
         def chk(out):
             gv = Job.view(out, pv, np.float32, B * n_chunks).reshape(B, n_chunks)

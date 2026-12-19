@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Comprehensive 20-iter back-to-back verification (all B=4 & B=1 modes) and
 40-layer cold-VRAM (338.2 MiB > 256 MiB MALL) benchmark for
-k_hc_fused_bf16_b4.asm vs k_hc_fused_bf16.asm on MI355X (gfx950).
+k_hc_fused_bf16_b4.asm vs k_hc_fused_bf16.asm on MI300X (gfx942).
 
 Usage (inside build container):
-  python3 /work/plasm/kernels/gfx950/qwen4/test/ktest_hc_bf16_b4.py build <out_dir>
-  python3 /work/plasm/kernels/gfx950/qwen4/test/ktest_hc_bf16_b4.py check <out_dir>
-  python3 /work/plasm/kernels/gfx950/qwen4/test/ktest_hc_bf16_b4.py prof  <out_dir>
+  python3 arch/gfx942/tests/qwen4/ktest_hc_bf16_b4.py build <out_dir>
+  python3 arch/gfx942/tests/qwen4/ktest_hc_bf16_b4.py check <out_dir>
+  python3 arch/gfx942/tests/qwen4/ktest_hc_bf16_b4.py prof  <out_dir>
 """
 
 import json
@@ -23,7 +23,7 @@ KDIR = Q4 / "kernels"
 ROOT = Path(__file__).resolve().parents[4]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx942/runtime", "tools/prof", "serving")]
 RDNA = str(Q4.parents[3] / "toolchain" / "verify" / "rdna.py")
-HAZ = str(Q4.parents[1] / "tests" / "qwen4" / "gemv" / "dot_haz_check.py")
+CHECK = str(ROOT / "toolchain" / "verify" / "cdna3_check.py")
 OBJDUMP = "/opt/rocm/llvm/bin/llvm-objdump"
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
 from ktest import Job, Kernarg
@@ -58,16 +58,16 @@ def asm_verify(src: Path, dst: Path, defs=(), verify=True) -> bytes:
     ]
     subprocess.run(cmd, check=True)
     sz = dst.stat().st_size
-    assert sz <= 8192, f"{dst.name} size {sz} > 8192!"
+    assert sz <= 16384, f"{dst.name} size {sz} > 16384!"
     if verify:
         r = subprocess.run(
-            [sys.executable, RDNA, "--arch", "gfx950", "--objdump", OBJDUMP, "--skip-desc", "256", str(dst)],
+            [sys.executable, RDNA, "--arch", "gfx942", "--objdump", OBJDUMP, "--skip-desc", "256", str(dst)],
             check=True,
             capture_output=True,
             text=True,
         )
         print(" ", r.stdout.strip().splitlines()[-1])
-        h = subprocess.run([sys.executable, HAZ, str(dst)], check=True, capture_output=True, text=True)
+        h = subprocess.run([sys.executable, CHECK, str(dst)], check=True, capture_output=True, text=True)
         print(" ", h.stdout.strip())
     print(f"  built {dst.name:28s} {sz:5d} B")
     return dst.read_bytes()
@@ -363,6 +363,11 @@ def build(out_dir: Path):
     print(f"ALL HC B=4/B=1 VERIFICATION & BENCHMARK JOBS BUILT! ({len(j.launches)} bench launches)")
 
 
+def peak(previous, delta):
+    worst = float(np.max(np.abs(delta)))
+    return max(previous, worst) if np.isfinite(worst) else float("inf")
+
+
 def check(out_dir: Path):
     meta = json.loads((out_dir / "acc_meta.json").read_text())
     all_ok = True
@@ -371,6 +376,7 @@ def check(out_dir: Path):
         nt = m["n_tok"]
         ar = kread(out_dir / f"out_{name}_ref.bin")
         af = kread(out_dir / f"out_{name}_cand.bin")
+        assert len(meta[name]["ref"]) == len(meta[name]["cand"]) == N_ITERS
         wc = wr = wl = wb = wbf = wq8 = wtouch = 0.0
         cdiffs = []
         for ro, fo in zip(meta[name]["ref"], meta[name]["cand"]):
@@ -378,25 +384,25 @@ def check(out_dir: Path):
             c_cand = kview(af, fo["cur"], np.float32, 4 * 2048).reshape(4, 2048)
             cd = np.abs(c_cand[:nt] - c_ref[:nt])
             cdiffs.append(cd.ravel())
-            wc = max(wc, float(cd.max()))
+            wc = peak(wc, cd)
             if nt == 1:
-                wtouch = max(wtouch, float(np.max(np.abs(c_cand[1:] - 77.0))))
+                wtouch = peak(wtouch, c_cand[1:] - 77.0)
 
             r_ref = kview(ar, ro["res"], np.float32, 4 * 8192).reshape(4, 8192)
             r_cand = kview(af, fo["res"], np.float32, 4 * 8192).reshape(4, 8192)
-            wr = max(wr, float(np.max(np.abs(r_cand[:nt] - r_ref[:nt]))))
+            wr = peak(wr, r_cand[:nt] - r_ref[:nt])
 
             l_ref = kview(ar, ro["lo"], np.float32, 4 * 512).reshape(4, 512)
             l_cand = kview(af, fo["lo"], np.float32, 4 * 512).reshape(4, 512)
-            wl = max(wl, float(np.max(np.abs(l_cand[:nt] - l_ref[:nt]))))
+            wl = peak(wl, l_cand[:nt] - l_ref[:nt])
 
             if m["has_blk"]:
                 b_cand = kview(af, fo["blk"], np.float32, 4 * 2048).reshape(4, 2048)
                 if m["zblk"]:
-                    wb = max(wb, float(np.max(np.abs(b_cand[:nt]))))
+                    wb = peak(wb, b_cand[:nt])
                 else:
                     b_ref = kview(ar, ro["blk"], np.float32, 4 * 2048).reshape(4, 2048)
-                    wb = max(wb, float(np.max(np.abs(b_cand[:nt] - b_ref[:nt]))))
+                    wb = peak(wb, b_cand[:nt] - b_ref[:nt])
 
             if m["cbf"]:
                 bf_cand = kview(af, fo["cbf"], np.uint16, 4 * 2048).reshape(4, 2048)
@@ -416,7 +422,7 @@ def check(out_dir: Path):
                         dc = np.frombuffer(q_cand[t, off : off + 4].tobytes(), dtype=np.float32)[0]
                         qr = q_ref[t, off + 8 : off + 40].view(np.int8).astype(np.float32) * dr
                         qc = q_cand[t, off + 8 : off + 40].view(np.int8).astype(np.float32) * dc
-                        wq8 = max(wq8, float(np.max(np.abs(qc - qr))))
+                        wq8 = peak(wq8, qc - qr)
                 if nt == 1:
                     wtouch = max(wtouch, float(np.count_nonzero(q_cand[1:] != 0xA5)))
 

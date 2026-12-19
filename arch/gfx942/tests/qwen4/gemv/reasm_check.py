@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""reasm_check.py <bin>... - disassemble each gfx950 kernel (skip 256-B desc)
+"""reasm_check.py <bin>... - disassemble each gfx942 kernel (skip 256-B desc)
 with llvm-objdump, re-assemble the text with llvm-mc -mcpu=gfx942 and compare
 the bytes. Catches operand rules the decoder accepts but the assembler
 rejects (GFX9 constant bus limit = 1 SGPR/literal per VALU op, VCC counts).
@@ -12,17 +12,15 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "toolchain" / "verify"))
-from rdna import wrap_amdgpu_elf
-
-LLVM = "/usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin/"
+from amdgpu import wrap_amdgpu_elf
 
 
 def check(path: Path) -> int:
     code = path.read_bytes()[256:]
     with tempfile.TemporaryDirectory() as td:
         o = Path(td) / "k.o"
-        o.write_bytes(wrap_amdgpu_elf(code, path.stem))
-        out = subprocess.check_output([LLVM + "llvm-objdump", "-d", "--mcpu=gfx942", str(o)], text=True)
+        o.write_bytes(wrap_amdgpu_elf(code, path.stem, arch="gfx942"))
+        out = subprocess.check_output(["llvm-objdump", "-d", "-z", "--mcpu=gfx942", str(o)], text=True)
         lines, words = [], []
         for ln in out.splitlines():
             m = re.match(r"^\s+(\S.*?)\s*//\s*([0-9A-F]+):\s*((?:[0-9A-F]{8}\s*)+)", ln)
@@ -31,10 +29,13 @@ def check(path: Path) -> int:
             asm, hexw = m.group(1), m.group(3).split()
             lines.append(asm)
             words.append(b"".join(int(w, 16).to_bytes(4, "little") for w in hexw))
+        if not lines or b"".join(words) != code:
+            print(f"{path.name}: incomplete disassembly")
+            return 1
         s = Path(td) / "k.s"
         s.write_text(".text\n" + "\n".join(lines) + "\n")
         r = subprocess.run(
-            [LLVM + "llvm-mc", "-triple=amdgcn-amd-amdhsa", "-mcpu=gfx942", "-show-encoding", str(s)],
+            ["llvm-mc", "-triple=amdgcn-amd-amdhsa", "-mcpu=gfx942", "-show-encoding", str(s)],
             capture_output=True,
             text=True,
             check=False,

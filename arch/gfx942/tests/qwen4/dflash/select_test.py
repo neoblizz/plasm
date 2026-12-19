@@ -172,7 +172,7 @@ def build():
         ao = j.buf(np.array([c["anchor"]], np.uint32))
         ho, io, vo = j.buf(c["hp"]), j.buf(c["ids"]), j.buf(c["vals"])
         ka = Kernarg().ptr(c["oo"]).ptr(ao).ptr(ho).ptr(io).ptr(vo).ptr(po).ptr(so).u32(V).u32(0)
-        j.launch(kb, ka, grid_x=64, block_x=64, lds=124992)
+        j.launch(kb, ka, grid_x=64, block_x=64, lds=9920)
     d = HERE / "jobs" / "select"
     j.write(d / "job.bin")
     np.save(d / "cases.npy", np.array([{"pcb": pcb, "scb": scb, "cases": cases}], dtype=object), allow_pickle=True)
@@ -215,7 +215,7 @@ def buildtime():
         vo = j.buf((10 + 2 * rng.standard_normal((7, 16))).astype(np.float32))
         kas.append(Kernarg().ptr(oo).ptr(ao).ptr(ho).ptr(io).ptr(vo).ptr(po).ptr(so).u32(VT).u32(0))
     for i in range(n):
-        j.launch(kb, kas[i], grid_x=64, block_x=64, lds=124992, queued=True, mark=(i == 0))
+        j.launch(kb, kas[i], grid_x=64, block_x=64, lds=9920, queued=True, mark=(i == 0))
     d = HERE / "jobs" / "select_t"
     j.write(d / "job.bin")
     je = Job()  # dispatch floor

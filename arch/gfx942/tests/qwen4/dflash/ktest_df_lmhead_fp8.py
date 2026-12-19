@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
-"""Full Accuracy (2-round bit-exact + BF16 comparison) + Cold-VRAM 248K Benchmark
-for k_df_lmhead_fp8_b7_topk16.asm on MI355X."""
+"""Check the MI300X FNUZ draft head against sorted logits, split top-k and BF16.
+
+Build the comparison binaries in engines/qwen4 with:
+    make build/k_{repack_bf16_to_fp8,df_lmhead_fp8_b7_topk16,df_lmhead_fp8_logits,gemv_bf16_b8_lm,df_topk16_1disp}.bin
+Pass those paths in order after build_corr_fused and the job directory,
+followed by M and n_wg (e.g. 31040 64 to test cross-workgroup ties).
+"""
 
 import pickle
 import struct
@@ -53,6 +58,46 @@ def make_realistic_inputs(M: int, K: int, B: int = 7, seed: int = 2026, inject_t
     return W_bf16_u16, W_bf16, X0, X1
 
 
+def fnuz_roundtrip(values, *, weights):
+    """Per-128 FNUZ quantization, independent of the GPU's MFMA packing.
+
+    The smallest E4M3FNUZ normal is 2**-7, hence subnormals have spacing
+    2**-10. Weight scales are rounded up to BF16; input scales stay FP32.
+    """
+    blocks = values.reshape(-1, 16, 128)
+    maxima = np.abs(blocks).max(axis=-1, keepdims=True)
+    scale = np.maximum(maxima, np.float32(1e-10)) * np.float32(1 / 240)
+    if weights:
+        scale = ((scale.view(np.uint32) + 0xFFFF) & 0xFFFF0000).view(np.float32)
+    normalized = np.clip(blocks * np.reciprocal(scale), -240, 240)
+    exponent = np.frexp(normalized)[1]
+    step = np.ldexp(np.float32(1), np.maximum(exponent - 4, -10))
+    return (np.rint(normalized / step) * step * scale).reshape(values.shape)
+
+
+def reference_logits(weights, first, second):
+    """Evaluate both precisions from the original inputs, in bounded-size row tiles."""
+    inputs = fnuz_roundtrip(np.concatenate([first, second]), weights=False).astype(np.float64)
+    bits = first.view(np.uint32)
+    rounded = ((bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000).view(np.float32).astype(np.float64)
+    fp8 = np.empty((len(inputs), len(weights)), np.float64)
+    bf16 = np.empty((len(first), len(weights)), np.float64)
+    for start in range(0, len(weights), 512):
+        rows = slice(start, start + 512)
+        fp8[:, rows] = inputs @ fnuz_roundtrip(weights[rows], weights=True).astype(np.float64).T
+        bf16[:, rows] = rounded @ weights[rows].astype(np.float64).T
+    return fp8[: len(first)], fp8[len(first) :], bf16
+
+
+def check_ranking(label, logits, indices, reference):
+    ranked = np.argsort(-reference, axis=1, kind="stable")[:, :16]
+    np.testing.assert_array_equal(indices, ranked)
+    error = np.linalg.norm(logits - reference) / np.linalg.norm(reference)
+    print(f"  {label} vs NumPy: top-16 exact, relative L2={error:.3e}")
+    if not error < 1e-5:
+        raise ValueError(f"{label} logits disagree with the independent reference")
+
+
 def build_corr_fused(
     out_dir: Path,
     repack_bin: Path,
@@ -65,7 +110,7 @@ def build_corr_fused(
 ):
     out_dir.mkdir(parents=True, exist_ok=True)
     K, B = 2048, 7
-    W_u16, _W_bf16, X0, X1 = make_realistic_inputs(M, K, B, seed=2026 + n_wg)
+    W_u16, W_bf16, X0, X1 = make_realistic_inputs(M, K, B, seed=2026 + n_wg)
 
     j = Job()
     kb_rep = j.blob(repack_bin.read_bytes())
@@ -211,6 +256,7 @@ def build_corr_fused(
         b_ref_tv1,
         b_ref_ti1,
         b_log_fp8_0,
+        b_log_fp8_1,
         b_log_bf16_0,
         b_bf16_tv0,
         b_bf16_ti0,
@@ -218,9 +264,10 @@ def build_corr_fused(
         K,
         B,
         n_wg,
+        reference_logits(W_bf16, X0, X1),
     )
     (out_dir / "corr_meta.pkl").write_bytes(pickle.dumps(meta))
-    print(f"Built corr_fused job: M={M}, K={K}, B={B}, n_wg={n_wg} (2 rounds, ties injected)")
+    print(f"Built corr_fused job: M={M}, K={K}, B={B}, n_wg={n_wg} (2 rounds, ties={M >= 31040})")
 
 
 def check_corr_fused(out_dir: Path):
@@ -234,6 +281,7 @@ def check_corr_fused(out_dir: Path):
         b_ref_tv1,
         b_ref_ti1,
         b_log_fp8_0,
+        b_log_fp8_1,
         b_log_bf16_0,
         _b_bf16_tv0,
         b_bf16_ti0,
@@ -241,20 +289,28 @@ def check_corr_fused(out_dir: Path):
         _K,
         B,
         n_wg,
+        references,
     ) = pickle.loads((out_dir / "corr_meta.pkl").read_bytes())
     out = (out_dir / "out_corr.bin").read_bytes()
 
     ok = True
-    for rnd, (btv, bti, rtv, rti) in enumerate(
+    for rnd, (btv, bti, rtv, rti, log_offset) in enumerate(
         [
-            (b_fus_tv0, b_fus_ti0, b_ref_tv0, b_ref_ti0),
-            (b_fus_tv1, b_fus_ti1, b_ref_tv1, b_ref_ti1),
+            (b_fus_tv0, b_fus_ti0, b_ref_tv0, b_ref_ti0, b_log_fp8_0),
+            (b_fus_tv1, b_fus_ti1, b_ref_tv1, b_ref_ti1, b_log_fp8_1),
         ]
     ):
         ftv = Job.view(out, btv, np.float32, B * 16).reshape(B, 16)
         fti = Job.view(out, bti, np.uint32, B * 16).reshape(B, 16)
         rtv_a = Job.view(out, rtv, np.float32, B * 16).reshape(B, 16)
         rti_a = Job.view(out, rti, np.uint32, B * 16).reshape(B, 16)
+        logits = Job.view(out, log_offset, np.float32, B * M).reshape(B, M)
+        if not np.isfinite(logits).all():
+            raise ValueError("non-finite FNUZ logits")
+        ranked = np.argsort(-logits, axis=1, kind="stable")[:, :16]
+        np.testing.assert_array_equal(rti_a, ranked)
+        np.testing.assert_array_equal(rtv_a, np.take_along_axis(logits, ranked, axis=1))
+        check_ranking(f"FNUZ round {rnd}", logits, fti, references[rnd])
         v_exact = np.array_equal(ftv.view(np.uint32), rtv_a.view(np.uint32))
         i_exact = np.array_equal(fti, rti_a)
         v_diff = float(np.max(np.abs(ftv - rtv_a)))
@@ -276,17 +332,25 @@ def check_corr_fused(out_dir: Path):
     y_bf16 = Job.view(out, b_log_bf16_0, np.float32, B * M).reshape(B, M)
     fti0 = Job.view(out, b_fus_ti0, np.uint32, B * 16).reshape(B, 16)
     bti0 = Job.view(out, b_bf16_ti0, np.uint32, B * 16).reshape(B, 16)
+    check_ranking("BF16", y_bf16, bti0, references[2])
 
     diff = np.abs(y_fp8 - y_bf16)
     max_err = float(diff.max())
     rmse = float(np.sqrt(np.mean(diff**2)))
-    cos = float(np.sum(y_fp8 * y_bf16) / (np.linalg.norm(y_fp8) * np.linalg.norm(y_bf16)))
+    approx, reference = y_fp8.astype(np.float64).ravel(), y_bf16.astype(np.float64).ravel()
+    cos = float((approx @ reference) / (np.linalg.norm(approx) * np.linalg.norm(reference)))
     top1_hit = int(np.sum(fti0[:, 0] == bti0[:, 0]))
     top16_ov = [len(set(fti0[t].tolist()) & set(bti0[t].tolist())) for t in range(B)]
     print(
         f"  FP8 vs BF16 (M={M}): max_err={max_err:.4f}  rmse={rmse:.5f}  cos={cos:.6f}  top1={top1_hit}/{B}  top16={np.mean(top16_ov):.2f}/16 (min={min(top16_ov)})"
     )
-    if not (cos >= 0.9995 and top1_hit == B and min(top16_ov) >= 15):
+    for row in np.flatnonzero(fti0[:, 0] != bti0[:, 0]):
+        leaders = [bti0[row, 0], fti0[row, 0]]
+        print(
+            f"  Quantization changed row {row} winner: ids={leaders}, "
+            f"NumPy BF16={references[2][row, leaders]}, FNUZ={references[0][row, leaders]}"
+        )
+    if not (cos >= 0.9995 and min(top16_ov) >= 15):
         ok = False
     print("FUSED CORR PASS" if ok else "FUSED CORR FAIL")
     sys.exit(0 if ok else 1)

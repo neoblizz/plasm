@@ -67,17 +67,17 @@ def make_sparse_mask_bytes(H1: int, seq_len: int, rng=None, seed_off=0) -> bytes
 
 
 # ============================================================================
-# Baseline cold-VRAM benchmarks (k_df_attn_v2 + k_gqa_idx_b8_v2)
+# Baseline cold-VRAM benchmarks (k_df_attn + k_gqa_idx_b8_v2)
 # ============================================================================
 def build_baseline_time(out_dir: Path):
     out_dir.mkdir(parents=True, exist_ok=True)
-    df_v2 = nasm_build(KDIR / "k_df_attn_v2.asm", out_dir / "df_attn_v2.bin")
-    gqa_v2 = nasm_build(KDIR / "k_gqa_idx_b8_v2.asm", out_dir / "gqa_idx_b8_v2.bin")
+    df_base = nasm_build(KDIR / "k_df_attn.asm", out_dir / "df_attn_base.bin")
+    gqa_v2 = nasm_build(KDIR / "k_gqa_idx_b8.asm", out_dir / "gqa_idx_b8_v2.bin")
 
-    # DFlash2 attn v2 cold-VRAM timing at Lr = 154, 512, 1024, 2048
+    # DFlash2 baseline cold-VRAM timing at Lr = 154, 512, 1024, 2048
     for Lr in (154, 512, 1024, 2048):
         j = Job()
-        kb = j.blob(df_v2.read_bytes())
+        kb = j.blob(df_base.read_bytes())
         # Ring slot: 2048 * 2 * 128 * 2B = 1 MiB for K, 1 MiB for V
         # Rotate >= 200 slots -> 400 MiB > 256 MiB LLC
         ring_bytes = 2048 * 2 * 128 * 2
@@ -103,7 +103,7 @@ def build_baseline_time(out_dir: Path):
                 .u32(ring_begin)
                 .u32(ring_end)
             )
-            j.launch(kb, ka, grid_x=128 * 512, block_x=512, lds=8768, queued=True, mark=(r == 10))
+            j.launch(kb, ka, grid_x=128 * 512, block_x=512, lds=17472, queued=True, mark=(r == 10))
         j.write(out_dir / f"t_df_v2_Lr{Lr}.bin")
 
     # GQA sparse v2 cold-VRAM timing at pos = 2767 (seq_len=2768), 4096 (seq_len=4097)
@@ -133,7 +133,7 @@ def build_baseline_time(out_dir: Path):
                 .u32(H1)
                 .u32(0)
             )
-            j.launch(kb, ka, grid_x=128 * 512, block_x=512, lds=77824, queued=True, mark=(r == 10))
+            j.launch(kb, ka, grid_x=256 * 512, block_x=512, lds=40960, queued=True, mark=(r == 10))
         j.write(out_dir / f"t_gqa_v2_{tag}.bin")
     print("Built baseline timing jobs!")
 
@@ -141,15 +141,15 @@ def build_baseline_time(out_dir: Path):
 # ============================================================================
 # DFlash2 attn v3 accuracy (10-iter stress) + cold-VRAM timing
 # ============================================================================
-def build_df_v3_acc(out_dir: Path, defs=(), nwg=256, blk=256, lds=16384):
+def build_df_v3_acc(out_dir: Path, defs=(), nwg=256, blk=512, lds=48128):
     out_dir.mkdir(parents=True, exist_ok=True)
-    df_v2 = nasm_build(KDIR / "k_df_attn_v2.asm", out_dir / "df_attn_v2.bin")
+    df_base = nasm_build(KDIR / "k_df_attn.asm", out_dir / "df_attn_base.bin")
     df_v3 = nasm_build(KDIR / "k_df_attn_v3.asm", out_dir / "df_attn_v3.bin", list(defs))
     print(f"df_attn_v3 size = {df_v3.stat().st_size} B (nwg={nwg}, blk={blk}, lds={lds})")
 
     rng = np.random.default_rng(2026)
     j = Job()
-    kb_v2 = j.blob(df_v2.read_bytes())
+    kb_base = j.blob(df_base.read_bytes())
     kb_v3 = j.blob(df_v3.read_bytes())
 
     # Single shared scratch buffer reused across ALL cases & 10 back-to-back iterations!
@@ -191,7 +191,7 @@ def build_df_v3_acc(out_dir: Path, defs=(), nwg=256, blk=256, lds=16384):
         b_o3 = j.buf(8 * 64 * 40)
 
         ka2 = Kernarg().ptr(b_o2).ptr(b_qkv).ptr(b_kr).ptr(b_vr).ptr(b_qn).ptr(b_kn).u32(rb).u32(rb + Lr)
-        j.launch(kb_v2, ka2, grid_x=128 * 512, block_x=512, lds=8768, queued=False)
+        j.launch(kb_base, ka2, grid_x=128 * 512, block_x=512, lds=17472, queued=False)
 
         ka3 = Kernarg().ptr(b_o3).ptr(b_qkv).ptr(b_kr).ptr(b_vr).ptr(b_qn).ptr(b_kn).u32(rb).u32(rb + Lr).ptr(b_scr)
         j.launch(kb_v3, ka3, grid_x=nwg * blk, block_x=blk, lds=lds, queued=False)
@@ -243,7 +243,7 @@ def check_df_v3_acc(out_dir: Path):
     print("ALL DF_ATTN_V3 ACCURACY TESTS PASS!")
 
 
-def build_df_v3_time(out_dir: Path, defs=(), nwg=256, blk=256, lds=16384, tag="v3"):
+def build_df_v3_time(out_dir: Path, defs=(), nwg=256, blk=512, lds=48128, tag="v3"):
     out_dir.mkdir(parents=True, exist_ok=True)
     df_v3 = nasm_build(KDIR / "k_df_attn_v3.asm", out_dir / f"df_attn_{tag}.bin", list(defs))
     for Lr in (154, 512, 1024, 2048):
@@ -282,9 +282,9 @@ def build_df_v3_time(out_dir: Path, defs=(), nwg=256, blk=256, lds=16384, tag="v
 # ============================================================================
 # GQA sparse v3 accuracy (10-iter stress) + cold-VRAM timing
 # ============================================================================
-def build_gqa_v3_acc(out_dir: Path, defs=(), nwg=256, blk=512, lds=49152):
+def build_gqa_v3_acc(out_dir: Path, defs=(), nwg=256, blk=512, lds=65536):
     out_dir.mkdir(parents=True, exist_ok=True)
-    gqa_v2 = nasm_build(KDIR / "k_gqa_idx_b8_v2.asm", out_dir / "gqa_idx_b8_v2.bin")
+    gqa_v2 = nasm_build(KDIR / "k_gqa_idx_b8.asm", out_dir / "gqa_idx_b8_v2.bin")
     gqa_v3 = nasm_build(KDIR / "k_gqa_idx_b8_v3.asm", out_dir / "gqa_idx_b8_v3.bin", list(defs))
     print(f"gqa_idx_b8_v3 size = {gqa_v3.stat().st_size} B (nwg={nwg}, blk={blk}, lds={lds})")
 
@@ -381,7 +381,7 @@ def build_gqa_v3_acc(out_dir: Path, defs=(), nwg=256, blk=512, lds=49152):
         ka2 = Kernarg().ptr(p_o2).ptr(p_q2).ptr(b_K).ptr(b_V).ptr(p_g2).u32(seq_len).f32(ATTN_SCALE).ptr(p_w2)
         ka2 = ka2.ptr(p_m2) if use_mask else ka2.u64(0)
         ka2 = ka2.u32(H1_use).u32(0)
-        j.launch(kb_v2, ka2, grid_x=128 * 512, block_x=512, lds=77824, queued=False)
+        j.launch(kb_v2, ka2, grid_x=256 * 512, block_x=512, lds=40960, queued=False)
 
         ka3 = Kernarg().ptr(p_o3).ptr(p_q3).ptr(b_K).ptr(b_V).ptr(p_g3).u32(seq_len).f32(ATTN_SCALE).ptr(p_w3)
         ka3 = ka3.ptr(p_m3) if use_mask else ka3.u64(0)
@@ -403,7 +403,7 @@ def build_gqa_v3_acc(out_dir: Path, defs=(), nwg=256, blk=512, lds=49152):
         ka2 = Kernarg().ptr(p_o2).ptr(p_q).ptr(b_K).ptr(b_V).ptr(p_g).u32(sl).f32(ATTN_SCALE).ptr(b_ws_v2)
         ka2 = ka2.ptr(p_m) if use_mask else ka2.u64(0)
         ka2 = ka2.u32(0).u32(0)
-        j.launch(kb_v2, ka2, grid_x=128 * 512, block_x=512, lds=77824, queued=False)
+        j.launch(kb_v2, ka2, grid_x=256 * 512, block_x=512, lds=40960, queued=False)
 
         ka3 = Kernarg().ptr(p_o3).ptr(p_q).ptr(b_K).ptr(b_V).ptr(p_g).u32(sl).f32(ATTN_SCALE).ptr(b_ws_v3)
         ka3 = ka3.ptr(p_m) if use_mask else ka3.u64(0)
@@ -451,7 +451,7 @@ def check_gqa_v3_acc(out_dir: Path):
     print("ALL GQA_IDX_B8_V3 ACCURACY TESTS PASS!")
 
 
-def build_gqa_v3_time(out_dir: Path, defs=(), nwg=256, blk=512, lds=49152, tag="v3"):
+def build_gqa_v3_time(out_dir: Path, defs=(), nwg=256, blk=512, lds=65536, tag="v3"):
     out_dir.mkdir(parents=True, exist_ok=True)
     gqa_v3 = nasm_build(KDIR / "k_gqa_idx_b8_v3.asm", out_dir / f"gqa_idx_b8_{tag}.bin", list(defs))
     for cname, seq_len, sparse in (

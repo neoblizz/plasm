@@ -432,7 +432,7 @@ def build_ple_acc():
             .u32(EPS_BITS)
             .u32(0)
         )
-        j.launch(k_new, ka_new, grid_x=256 * 256, block_x=256, lds=78848)
+        j.launch(k_new, ka_new, grid_x=256 * 256, block_x=256, lds=65536)
 
         # Also save CPU fp64 reference for iter 0 and iter 3!
         cpu_ref = ple_ref_fp64(res4, emb4, w_key, w_val, w_nk, w_nq, w_nc, hist_in, w_conv) if it in (0, 3) else None
@@ -595,7 +595,7 @@ def build_ple_bench(n_sets=8):
                     .u32(EPS_BITS)
                     .u32(0)
                 )
-                j.launch(k_new, ka_new, grid_x=256 * 256, block_x=256, lds=78848, queued=True, mark=(it == 0))
+                j.launch(k_new, ka_new, grid_x=256 * 256, block_x=256, lds=65536, queued=True, mark=(it == 0))
         d = HERE / "jobs" / f"ple_l1_b4_{mode}_bench"
         d.mkdir(parents=True, exist_ok=True)
         j.write(d / "job.bin")

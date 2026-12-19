@@ -1,9 +1,9 @@
 """hc2_test.py - GPU test of the fused B=4 HC chain (perf_hc2):
-    new: k_hc_dn_b4 -> k_hc_up_mix2_b4
+    new: k_hc_dn_b4 -> k_hc_up_mix2_b4 or k_hc_up_c8_b4
     old: k_hc_comb_norm | k_hc_norm -> k_gemv_q8_b4_k8192 -> k_hc_up_mix_b4
 Both chains run in one job on the same inputs; the outputs must be
 bit-identical (res_hc, xn, lo / inject, cur, cur_q8). A float64 numpy
-reference of cur is also reported (sanity, nrm < 1e-4).
+reference of cur is also reported for context on Q8_1 rounding.
 
     python3 hc2_test.py build   -> jobs/hc2/job.bin
     (host) arch/gfx942/tests/ktest/ktest_remote.sh <dir>/jobs/hc2
@@ -53,6 +53,8 @@ def make():
         for n in ["k_hc_comb_norm", "k_hc_norm", "k_hc_up_mix_b4", "k_hc_dn_b4", "k_hc_up_mix2_b4"]
     }
     kb["k_gemv_q8_b4_k8192"] = j.blob((KG / "k_gemv_q8_b4_k8192.bin").read_bytes())
+    up_c8 = j.blob((KG.parents[1] / "build" / "k_hc_up_c8_b4.bin").read_bytes())
+    counters = j.buf(np.zeros(96, np.uint32))
     checks = []
     rng = np.random.default_rng(4242)
     for case, M, mode, sh in CASES:
@@ -115,15 +117,24 @@ def make():
         ka = ka.ptr(n["res"])
         ka = ka.ptr(n["lo"]) if M > 256 else ka.u64(0)
         j.launch(kb["k_hc_up_mix2_b4"], ka, grid_x=64 * 1024, block_x=1024, lds=1664)
+        n["c8_res"] = j.buf(res)
+        n["c8_lo"] = j.buf(inj)
+        n["c8_cur"] = j.buf(4 * 2048 * 4)
+        n["c8_cq"] = j.buf(4 * 2560)
+        ka = Kernarg().ptr(n["c8_cur"]).ptr(n["c8_cq"]).ptr(b["wu"]).ptr(n["P"]).ptr(n["xn"])
+        ka = ka.ptr(n["rn"]) if mode == "comb" else ka.u64(0)
+        ka = ka.ptr(n["c8_res"])
+        ka = ka.ptr(n["c8_lo"]) if M > 256 else ka.u64(0)
+        j.launch(up_c8, ka.ptr(counters).u64(0), grid_x=256 * 256, block_x=256, lds=1668)
         checks.append((case, M, mode, sh, o, n, res, bo, inj, so, sg, nw, wd, wu))
-    return j, checks
+    return j, checks, counters
 
 
 def bits(out, off, n):
     return Job.view(out, off, np.uint32, n)
 
 
-def check(out, checks):
+def check(out, checks, counter_offset):
     nfail = 0
     for case, M, mode, sh, o, n, res, bo, inj, so, sg, nw, wd, wu in checks:
 
@@ -145,6 +156,10 @@ def check(out, checks):
         same("xn", o["xn"], n["xn"], 4 * 8192)
         same("cur", o["cur"], n["cur"], 4 * 2048)
         same("cur_q8", o["cq"], n["cq"], 4 * 2560, np.uint8)
+        same("c8 res_hc", o["res"], n["c8_res"], 4 * 8192)
+        same("c8 cur", o["cur"], n["c8_cur"], 4 * 2048)
+        same("c8 cur_q8", o["cq"], n["c8_cq"], 4 * 2560, np.uint8)
+        same("c8 inject", n["lo"], n["c8_lo"], 4 * 512)
         # lo: (P0 + P1) + (P2 + P3) in f32 == old GEMV output
         P = Job.view(out, n["P"], F32, 4 * 4 * 512).reshape(4, 4, 512)
         lo_new = ((P[0] + P[1]) + (P[2] + P[3]))[:, :M]
@@ -180,17 +195,20 @@ def check(out, checks):
         print(
             f"{case:22s} {'cur vs f64 ref':18s} info  nrm={nrm:.2e} (Q8_1 activation rounding; same for the old chain)"
         )
-    return nfail
+    counters = bits(out, counter_offset, 96)
+    good = not np.any(counters[:32]) and np.all(counters[32:] == 4 * len(checks))
+    print(f"c8 generation counters: {'PASS' if good else 'FAIL'}")
+    return nfail + int(not good)
 
 
 def main():
-    j, checks = make()
+    j, checks, counter_offset = make()
     d = HERE / "jobs" / "hc2"
     if sys.argv[1] == "build":
         j.write(d / "job.bin")
         print(f"wrote {d}/job.bin: {len(j.launches)} launches, {len(j.img) >> 20} MiB")
         return
-    nf = check(Job.read(d / "out.bin"), checks)
+    nf = check(Job.read(d / "out.bin"), checks, counter_offset)
     print(f"--- {nf} FAIL")
     sys.exit(1 if nf else 0)
 

@@ -5,7 +5,7 @@
   (host)  arch/gfx942/tests/ktest/ktest_remote.sh test/dense/jobs/<job>
   python3 bf16x_test.py check <job>
 
-Binaries: build/k_gemv_bf16x.bin (B4), build/k_gemv_bf16x_ks.bin (B4, K = 512)
+Binaries: build/k_gemv_bf16x{,_cc2,_ks}.bin (B4, CC2, KS respectively)
 (make -f Makefile FP8=1 ... or nasm by hand).
 
 Reference (float64): y[t][r] = sum_k W[r][k] * bf16_rne(x[t][k]) (the kernel rounds
@@ -26,9 +26,9 @@ sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 from ktest import Job, Kernarg
 
 BUILD = HERE.parents[2] / "engines" / "qwen4" / "build"
-BINS = {"b4": "k_gemv_bf16x.bin", "ks": "k_gemv_bf16x_ks.bin"}
-RG = {"b4": 4, "ks": 4}
-NT = {"b4": 4, "ks": 4}
+BINS = {"b4": "k_gemv_bf16x.bin", "ks": "k_gemv_bf16x_ks.bin", "cc2": "k_gemv_bf16x_cc2.bin"}
+RG = dict.fromkeys(BINS, 4)
+NT = dict.fromkeys(BINS, 4)
 GUARD = 4096
 
 
@@ -61,6 +61,11 @@ CASES = [
     ("ks_single_odd", "ks", 0, 101, 512, 1, 8192, 2048, False),
     ("b4_head", "b4", 3, 1280, 2048, 32, 0, 8192, False),
     ("b4_head_ties", "b4", 3, 1330, 2048, 32, 0, 8192, False),
+    ("cc2_single_2048", "cc2", 0, 777, 2048, 3, 4096, 8192, False),
+    ("cc2_dual_odd", "cc2", 1, 37, 2048, 2, 2048, 8192, False),
+    ("cc2_swiglu", "cc2", 2, 512, 2048, 1, 2048, 8192, False),
+    ("cc2_split_eh", "cc2", 0, 256, 4096, 1, 8192, 0, True),
+    ("cc2_head", "cc2", 3, 1330, 2048, 32, 0, 8192, False),
 ]
 
 

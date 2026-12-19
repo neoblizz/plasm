@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Comprehensive 20-iter back-to-back verification & 40-layer cold-HBM (338.2 MiB) benchmark
-for k_hc_fused_bf16_b8_v4.asm vs k_hc_fused_bf16_b8_v3.asm on MI355X (gfx950).
+for k_hc_fused_bf16_b8_v4.asm vs two k_hc_fused_bf16_b4.asm dispatches on MI300X (gfx942).
 
 Usage (inside build container / ROCm container):
   python3 test/ktest_hc_bf16_b8_v4.py build <out_dir>
@@ -14,15 +14,16 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ktest"))
+from ktest import Job, Kernarg
+
 Q4 = Path(__file__).resolve().parents[2] / "engines" / "qwen4"
 KDIR = Q4 / "kernels"
 # NASM search path, as NASM_INC in the Makefiles: the kernels %include these by bare name
 ROOT = Path(__file__).resolve().parents[4]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx942/runtime", "tools/prof", "serving")]
 RDNA = str(Q4.parents[3] / "toolchain" / "verify" / "rdna.py")
-HAZ = str(Q4.parents[1] / "tests" / "qwen4" / "gemv" / "dot_haz_check.py")
-sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg
+CHECK = str(ROOT / "toolchain" / "verify" / "cdna3_check.py")
 
 kread = Job.read
 kview = Job.view
@@ -74,16 +75,17 @@ def asm_verify(src: Path, dst: Path, defs=(), verify=True) -> bytes:
     ]
     subprocess.run(cmd, check=True)
     sz = dst.stat().st_size
-    assert sz <= 8192, f"{dst.name} size {sz} > 8192!"
+    assert sz <= 16384, f"{dst.name} size {sz} > 16384!"
     if verify:
+        objdump = "/opt/rocm/llvm/bin/llvm-objdump"
         r = subprocess.run(
-            [sys.executable, RDNA, "--arch", "gfx950", "--skip-desc", "256", str(dst)],
+            [sys.executable, RDNA, "--arch", "gfx942", "--objdump", objdump, "--skip-desc", "256", str(dst)],
             check=True,
             capture_output=True,
             text=True,
         )
         print(" ", r.stdout.strip().splitlines()[-1])
-        h = subprocess.run([sys.executable, HAZ, str(dst)], check=True, capture_output=True, text=True)
+        h = subprocess.run([sys.executable, CHECK, str(dst)], check=True, capture_output=True, text=True)
         print(" ", h.stdout.strip())
     print(f"  built {dst.name:28s} {sz:5d} B")
     return dst.read_bytes()
@@ -156,23 +158,34 @@ MODES = [
         "M": 260,
         "h1_off": H1_OFF,
     },
+    {
+        "name": "mode7_cached",
+        "k": "v4_cached",
+        "has_blk": True,
+        "zblk": 1,
+        "sh": True,
+        "cbf": True,
+        "tap": True,
+        "M": 260,
+        "h1_off": H1_OFF,
+    },
 ]
 
 
 def build(out_dir: Path):
     out_dir.mkdir(parents=True, exist_ok=True)
-    v3_src = KDIR / "k_hc_fused_bf16_b8_v3.asm"
+    b4_src = KDIR / "k_hc_fused_bf16_b4.asm"
     v4_src = KDIR / "k_hc_fused_bf16_b8_v4.asm"
 
     bins = {
-        "v3_prod": asm_verify(v3_src, out_dir / "v3_prod.bin", (), verify=False),
-        "v4_def": asm_verify(v4_src, out_dir / "v4_def.bin", (), verify=True),
+        "b4": asm_verify(b4_src, out_dir / "b4.bin", ("WD_CPOL=2",)),
+        "v4_def": asm_verify(v4_src, out_dir / "v4_def.bin", ("COALESCED=1", "WD_CPOL=2"), verify=True),
+        "v4_cached": asm_verify(v4_src, out_dir / "v4_cached.bin"),
         "v4_nospx": asm_verify(v4_src, out_dir / "v4_nospx.bin", ("XCC_SC0=0",), verify=True),
         "v4_bar1_sc0": asm_verify(v4_src, out_dir / "v4_bar1_sc0.bin", ("BAR_MODE=1", "XCC_SC0=1"), verify=True),
         "v4_bar1_nospx": asm_verify(v4_src, out_dir / "v4_bar1_nospx.bin", ("BAR_MODE=1", "XCC_SC0=0"), verify=True),
     }
 
-    # Build 20-iter back-to-back coherence + accuracy jobs for all 6 modes (ref = v3_prod vs cand = v4 variant)
     meta = {}
     for mi, m in enumerate(MODES):
         iters_data = []
@@ -197,7 +210,7 @@ def build(out_dir: Path):
             )
         h1 = m["h1_off"]
         meta[m["name"]] = {}
-        for role, kkey in [("ref", "v3_prod"), ("cand", m["k"])]:
+        for role, kkey in [("ref", "b4"), ("cand", m["k"])]:
             j = Job()
             kb = j.blob(bins[kkey])
             p_sz = (h1 + 32768) if h1 else 65536
@@ -219,16 +232,26 @@ def build(out_dir: Path):
                 cbf_b = j.buf(np.zeros(cbf_sz, dtype=np.uint8)) if m["cbf"] else 0
                 # tap_dst: 8 tokens x 5 taps x 2048 f32 = 8 * 40960 = 327680 B (col offset 0)
                 tap_b = j.buf(np.zeros(8 * 40960, dtype=np.uint8)) if m["tap"] else 0
-                ka = Kernarg().ptr(res_b).ptr(blk_b) if m["has_blk"] else Kernarg().ptr(res_b).u64(0)
-                ka = ka.ptr(lo_b)
-                ka = ka.ptr(sh_b) if m["sh"] else ka.u64(0)
-                ka = ka.ptr(shg_b) if m["sh"] else ka.u64(0)
-                ka = ka.ptr(nw_b).u32(m["zblk"]).u32(0)
-                ka = ka.ptr(cbf_b) if m["cbf"] else ka.u64(0)
-                ka = ka.ptr(wd_b).ptr(p_b).u32(m["M"]).u32(EPS_BITS).ptr(cur_b)
-                ka = ka.ptr(tap_b) if m["tap"] else ka.u64(0)
-                ka = ka.ptr(wu_b).u64(h1).ptr(ctr)
-                j.launch(kb, ka, grid_x=256 * 512, block_x=512, lds=8704, queued=True)
+                for half in range(2 if role == "ref" else 1):
+
+                    def addr(base, half_bytes):
+                        return base + half * (h1 or half_bytes)
+
+                    ka = Kernarg().ptr(addr(res_b, 131072))
+                    ka = ka.ptr(addr(blk_b, 32768)) if m["has_blk"] else ka.u64(0)
+                    ka = ka.ptr(addr(lo_b, 8192))
+                    ka = ka.ptr(addr(sh_b, 32768)) if m["sh"] else ka.u64(0)
+                    ka = ka.ptr(addr(shg_b, 64)) if m["sh"] else ka.u64(0)
+                    ka = ka.ptr(nw_b).u32(m["zblk"]).u32(0)
+                    ka = ka.ptr(addr(cbf_b, 16384)) if m["cbf"] else ka.u64(0)
+                    ka = ka.ptr(wd_b).ptr(p_b).u32(m["M"]).u32(EPS_BITS).ptr(addr(cur_b, 32768))
+                    if role == "ref":
+                        ka = ka.u64(0).ptr(wu_b).u64(0).ptr(ctr)
+                        j.launch(kb, ka, grid_x=256 * 256, block_x=256, lds=4608, queued=True)
+                    else:
+                        ka = ka.ptr(tap_b) if m["tap"] else ka.u64(0)
+                        ka = ka.ptr(wu_b).u64(h1).ptr(ctr)
+                        j.launch(kb, ka, grid_x=256 * 512, block_x=512, lds=8704, queued=True)
                 offs.append({"cur": cur_b, "res": res_b, "lo": lo_b, "blk": blk_b, "cbf": cbf_b, "tap": tap_b})
             j.write(out_dir / f"acc_{m['name']}_{role}.bin")
             meta[m["name"]][role] = offs
@@ -238,7 +261,7 @@ def build(out_dir: Path):
     wd_sz = 260 * 8192 * 2
     wu_sz = 8192 * 256 * 2
     n_slots = 40
-    for bname in ("v3_prod", "v4_def", "v4_nospx", "v4_bar1_sc0"):
+    for bname in ("v4_def", "v4_nospx", "v4_bar1_sc0"):
         j = Job()
         kb = j.blob(bins[bname])
         ctr = j.buf(np.zeros(4096, dtype=np.uint8))
@@ -278,6 +301,15 @@ def build(out_dir: Path):
     print("ALL V4 VERIFICATION & BENCHMARK JOBS BUILT!")
 
 
+def mismatches(actual, expected):
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    if actual.dtype == np.float32:
+        bad = ~np.isfinite(actual) | ~np.isfinite(expected) | (actual.view(np.uint32) != expected.view(np.uint32))
+    else:
+        bad = actual != expected
+    return int(np.count_nonzero(bad))
+
+
 def check(out_dir: Path):
     meta = json.loads((out_dir / "acc_meta.json").read_text())
     all_ok = True
@@ -286,69 +318,42 @@ def check(out_dir: Path):
         h1 = m["h1_off"]
         ar = kread(out_dir / f"out_{name}_ref.bin")
         af = kread(out_dir / f"out_{name}_cand.bin")
-        wc = wr = wl = wb = wbf = wt = 0.0
-        for ro, fo in zip(meta[name]["ref"], meta[name]["cand"]):
-            wc = max(
-                wc,
-                float(
-                    np.max(
-                        np.abs(
-                            read_halves(af, fo["cur"], 32768, h1, np.float32)
-                            - read_halves(ar, ro["cur"], 32768, h1, np.float32)
-                        )
-                    )
-                ),
-            )
-            wr = max(
-                wr,
-                float(
-                    np.max(
-                        np.abs(
-                            read_halves(af, fo["res"], 131072, h1, np.float32)
-                            - read_halves(ar, ro["res"], 131072, h1, np.float32)
-                        )
-                    )
-                ),
-            )
-            wl = max(
-                wl,
-                float(
-                    np.max(
-                        np.abs(
-                            read_halves(af, fo["lo"], 8192, h1, np.float32)
-                            - read_halves(ar, ro["lo"], 8192, h1, np.float32)
-                        )
-                    )
-                ),
-            )
-            if m["has_blk"]:
-                wb = max(
-                    wb,
-                    float(
-                        np.max(
-                            np.abs(
-                                read_halves(af, fo["blk"], 32768, h1, np.float32)
-                                - read_halves(ar, ro["blk"], 32768, h1, np.float32)
-                            )
-                        )
-                    ),
-                )
+        if len(meta[name]["ref"]) != N_ITERS or len(meta[name]["cand"]) != N_ITERS:
+            raise ValueError(f"{name}: expected {N_ITERS} B4 pairs and B8 results")
+        sizes = {"cur": 32768, "res": 131072, "lo": 8192}
+        if m["has_blk"]:
+            sizes["blk"] = 32768
+        differences = dict.fromkeys(sizes, 0)
+        for iteration, (ro, fo) in enumerate(zip(meta[name]["ref"], meta[name]["cand"])):
+            counts = {}
+            for field, half_bytes in sizes.items():
+                actual = read_halves(af, fo[field], half_bytes, h1, np.float32)
+                expected = read_halves(ar, ro[field], half_bytes, h1, np.float32)
+                counts[field] = mismatches(actual, expected)
+                if field == "cur":
+                    current = actual
+                if field == "blk" and m["zblk"]:
+                    counts["zblk"] = int(np.count_nonzero(actual))
             if m["cbf"]:
                 c_cand = read_halves(af, fo["cbf"], 16384, h1, np.uint16)
                 c_ref = read_halves(ar, ro["cbf"], 16384, h1, np.uint16)
-                wbf = max(wbf, float(np.max(np.abs(c_cand.astype(np.int32) - c_ref.astype(np.int32)))))
+                counts["cbf"] = mismatches(c_cand, c_ref)
+                counts["rne"] = mismatches(c_cand, f32_to_bf16_rne(current))
             if m["tap"]:
                 t_cand = kview(af, fo["tap"], np.float32, 8 * 10240)
-                t_ref = kview(ar, ro["tap"], np.float32, 8 * 10240)
-                wt = max(wt, float(np.max(np.abs(t_cand - t_ref))))
-        ok = max(wc, wr, wl, wb, wbf, wt) < 1e-5
+                t_ref = np.zeros((8, 10240), dtype=np.float32)
+                t_ref[:, :2048] = current.reshape(8, 2048)
+                counts["tap"] = mismatches(t_cand, t_ref.ravel())
+            if any(counts.values()):
+                print(f"  {name} iteration {iteration}: {counts}")
+            for field, count in counts.items():
+                differences[field] = differences.get(field, 0) + count
+        ok = not any(differences.values())
         all_ok &= ok
-        print(
-            f"  [{'PASS' if ok else 'FAIL'}] {name:20s} ({N_ITERS}/{N_ITERS} iters vs v3): "
-            f"cur={wc:.2e} res={wr:.2e} lo={wl:.2e} blk={wb:.2e} cbf_ulp={wbf:.0f} tap={wt:.2e}"
-        )
-    assert all_ok, "ACCURACY VERIFICATION FAILED!"
-    print("ALL 6 MODES x 20 CONSECUTIVE ITERATIONS PASSED BIT-EXACT!")
+        print(f"  [{'PASS' if ok else 'FAIL'}] {name} ({N_ITERS} iters vs 2x B4) mismatches: {differences}")
+    if not all_ok:
+        raise SystemExit("ACCURACY VERIFICATION FAILED!")
+    print(f"ALL {len(MODES)} MODES x {N_ITERS} CONSECUTIVE ITERATIONS PASSED BIT-EXACT!")
 
 
 if __name__ == "__main__":

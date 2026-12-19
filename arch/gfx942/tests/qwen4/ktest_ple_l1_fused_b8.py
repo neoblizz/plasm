@@ -117,14 +117,14 @@ def build_acc():
             ka_bf16_q(r_key, b_wkey, r_emb, 8192, 2048, 8192, 32768, x_h1, yk_h1),
             grid_x=256 * 256,
             block_x=256,
-            lds=74752,
+            lds=65536,
         )
         j.launch(
             k_bf16_q,
             ka_bf16_q(r_val, b_wval, r_emb, 2048, 2048, 8192, 8192, x_h1, yv_h1),
             grid_x=64 * 256,
             block_x=256,
-            lds=74752,
+            lds=65536,
         )
         h1_arg = 0 if contig else H1_OFF
         ka_old = (
@@ -169,7 +169,7 @@ def build_acc():
             .u32(0)
             .ptr(ctr_new)
         )
-        j.launch(k_ple_new, ka_new, grid_x=256 * 256, block_x=256, lds=78848)
+        j.launch(k_ple_new, ka_new, grid_x=256 * 256, block_x=256, lds=65536)
 
         cases.append((f"iter_{it}_{'ctg' if contig else 'h1'}", contig, H1_OFF, CKPT_STRIDE, r_res, r_ck, n_res, n_ck))
 
@@ -260,7 +260,7 @@ def build_bench(n_sets=8):
                     ka_bf16_q(b_key, wkeys[s], b_emb, 8192, 2048, 8192, 32768, H1_OFF, H1_OFF),
                     grid_x=256 * 256,
                     block_x=256,
-                    lds=74752,
+                    lds=65536,
                     queued=True,
                     mark=(it == 0),
                 )
@@ -269,7 +269,7 @@ def build_bench(n_sets=8):
                     ka_bf16_q(b_val, wvals[s], b_emb, 2048, 2048, 8192, 8192, H1_OFF, H1_OFF),
                     grid_x=64 * 256,
                     block_x=256,
-                    lds=74752,
+                    lds=65536,
                     queued=True,
                     nobar=True,
                 )
@@ -312,7 +312,7 @@ def build_bench(n_sets=8):
                     .u32(0)
                     .ptr(ctr_new)
                 )
-                j.launch(k_ple_new, ka_new, grid_x=256 * 256, block_x=256, lds=78848, queued=True, mark=(it == 0))
+                j.launch(k_ple_new, ka_new, grid_x=256 * 256, block_x=256, lds=65536, queued=True, mark=(it == 0))
 
         d = HERE / "jobs" / f"ple_l1_{mode}_bench"
         d.mkdir(parents=True, exist_ok=True)

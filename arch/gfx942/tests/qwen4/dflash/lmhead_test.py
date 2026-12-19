@@ -1,5 +1,5 @@
-"""lmhead_test.py - GPU test of the DFlash2 draft LM head (k_df_lmhead_q4_0_b7)
-and the exact top-16 (k_df_topk16 stage 1 + k_df_topk16_merge stage 2), 3 dispatches.
+"""lmhead_test.py - GPU test of both layouts of the DFlash2 Q4_0 draft LM head
+and both the two-stage and single-dispatch exact top-16 kernels.
 
     python3 lmhead_test.py build      -> jobs/lmhead/job.bin (correctness)
                                          jobs/lmhead_t{chain,gemv,topk,rot}/job.bin (timing)
@@ -98,6 +98,10 @@ def build():
     km_b = (KB / "k_df_topk16_merge.bin").read_bytes()
     j = Job()
     kl, kt, km = j.blob(kl_b), j.blob(kt_b), j.blob(km_b)
+    split = j.blob((KB / "k_df_lmhead_q4_0_b7_hs.bin").read_bytes())
+    single = j.blob((KB / "k_df_topk16_1disp.bin").read_bytes())
+    counter = j.buf(512)
+    single_pv, single_pi = j.buf(NT * 512 * 4), j.buf(NT * 512 * 4)
     meta = []
     for name, M, seed in CASES:
         r = np.random.default_rng(seed)
@@ -133,11 +137,25 @@ def build():
         pv, pi = j.buf(NT * nwg * 64), j.buf(NT * nwg * 64)
         ov, oi = j.buf(NT * 64), j.buf(NT * 64)
         add_chain(j, kl, kt, km, M, wb, xb, lg, pv, pi, ov, oi)
+        split_w = j.buf(raw[..., 2:].tobytes() + raw[..., :2].tobytes())
+        split_lg = j.buf(NT * M * 4 + 256)
+        single_ov, single_oi = j.buf(NT * 64), j.buf(NT * 64)
+        j.launch(
+            split,
+            Kernarg().ptr(split_lg).u64(0).ptr(split_w).ptr(xb + XS).u32(M).u32(M * 4).u32(XS).u32(0),
+            grid_x=((M + 127) // 128) * 64,
+            block_x=64,
+        )
+        args = Kernarg().ptr(single_ov).ptr(single_oi).ptr(split_lg).ptr(single_pv).ptr(single_pi).ptr(counter)
+        j.launch(single, args.u32(M).u32(M).u32(16).u32(0), grid_x=NT * 32 * 256, block_x=256, lds=5632)
         meta.append(
             {
                 "name": name,
                 "M": M,
                 "lg": lg,
+                "split_lg": split_lg,
+                "single_ov": single_ov,
+                "single_oi": single_oi,
                 "ov": ov,
                 "oi": oi,
                 "dups": dups,
@@ -213,6 +231,14 @@ def check():
         ov = Job.view(out, m["ov"], np.float32, NT * 16).reshape(NT, 16)
         oi = Job.view(out, m["oi"], np.uint32, NT * 16).reshape(NT, 16)
         guard = Job.view(out, m["lg"] + NT * M * 4, np.uint8, 256)
+        split_ok = np.array_equal(
+            Job.view(out, m["lg"], np.uint32, NT * M + 64),
+            Job.view(out, m["split_lg"], np.uint32, NT * M + 64),
+        )
+        single_ok = all(
+            np.array_equal(Job.view(out, m[key], np.uint32, NT * 16), Job.view(out, m["single_" + key], np.uint32, NT * 16))
+            for key in ("ov", "oi")
+        )
         ref, mag = ref_logits(m["dw"], m["nib"], m["dx"], m["sx"], m["qx"])
         err = np.abs(lg.astype(np.float64) - ref)
         tol = 1e-4 * mag + 1e-6
@@ -233,14 +259,16 @@ def check():
             if m["dups"]:
                 d = [i for i in oi[t] if i in m["dups"]]
                 tie_ok &= d == sorted(d) and len(d) == len(m["dups"])
-        ok = lg_ok and topk_exact == NT and mism == 0 and tie_ok
+        ok = lg_ok and topk_exact == NT and mism == 0 and tie_ok and split_ok and single_ok
         ok_all &= ok
         print(
             f"{m['name']:12s} logits max_abs {err.max():.3e} max(err/tol) {(err / tol).max():.3f} guard {'ok' if not guard.any() else 'BAD'} | "
             f"top16 exact vs GPU logits {topk_exact}/{NT} | vs f64 ref: {mism} mismatches, {near} near-tie swaps | "
-            f"dup ties ordered {tie_ok} | {'PASS' if ok else 'FAIL'}"
+            f"dup ties ordered {tie_ok} | split exact {split_ok} | 1disp exact {single_ok} | {'PASS' if ok else 'FAIL'}"
         )
     print("ALL PASS" if ok_all else "SOME FAIL")
+    if not ok_all:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

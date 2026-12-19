@@ -28,7 +28,7 @@ from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 JOB = HERE.parents[2] / "engines" / "qwen4" / "jobs" / "moe_fp8g"
-GGU_LDS, GDN_LDS, TILE = 81920, 70144, 128
+GGU_LDS, GDN_LDS, TILE = 47104, 35072, 128
 
 
 def tables(ids):

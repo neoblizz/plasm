@@ -1,0 +1,6 @@
+{
+  "minimax-m31": {"script":"../engines/minimax_m31/minimax_m31_test.py", "jobs":{"jobs/job.bin":"jobs/out.bin"}},
+  "glm53-744b": {"script":"../engines/glm53_744b/glm53_744b_test.py", "jobs":{"jobs/job.bin":"jobs/out.bin"}},
+  "glm53-flash": {"script":"../engines/glm53_flash/glm53_flash_test.py", "jobs":{"jobs/job.bin":"jobs/out.bin"}},
+  "kimi-k3": {"script":"../engines/kimi_k3/kimi_k3_test.py", "jobs":{"jobs/job.bin":"jobs/out.bin"}}
+}

@@ -4,12 +4,12 @@
   host: arch/gfx942/tests/ktest/ktest_remote.sh <worktree>/kernels/gfx950/qwen4/jobs/moe_fp8
   python3 fp8_test.py check
 
-Real shapes: gate/up [E][512][2048], down [E][2048][512] e4m3fn, F32 128x128 block
+Real shapes: gate/up [E][512][2048], down [E][2048][512] e4m3fnuz, F32 128x128 block
 scales [E][R/128][C/128] (layout of the FP8 build). Weights: random e4m3 (normal),
 scales U(0.002, 0.02); x / h: f32 normal (with a few large outliers per row).
 Reference (float64 sums, float32 quantization steps like the kernel):
-x -> bf16 RNE -> per 128-group s = f32(max(amax, 1e-10) * f32(1/448)),
-q = e4m3(clip(xb * (1/s), +-448)); dot per 128-block * w_scale * s.
+x -> bf16 RNE -> per 128-group s = f32(max(amax, 1e-10) * f32(1/240)),
+q = e4m3(clip(xb * (1/s), +-240)); dot per 128-block * w_scale * s.
 The kernel uses v_rcp_f32 for 1/s (1 ulp), so a rare q differs by one e4m3
 step: pass rule max abs err / max |ref| < 2e-4 (typical values ~1e-7). GU writes h as bf16
 (RNE): its error may also have half a bf16 step (2^-8 |ref|).
@@ -32,7 +32,15 @@ JOB = HERE.parents[2] / "engines" / "qwen4" / "jobs" / "moe_fp8"
 EMBD, FF, NUSED = 2048, 512, 8
 NE_GU, NE_DN = 33, 32  # experts in the test tensors (up(e) = gate(e + 1))
 GU_LDS, DN_LDS = 12544, 25216
-F8 = ml_dtypes.float8_e4m3fn
+F8 = ml_dtypes.float8_e4m3fnuz
+
+
+def dedup_b4(ids):
+    """FP8 GUDN reads the number of active experts from uniq_ids[47]."""
+    assert ids.shape == (4, NUSED)
+    experts, masks, slots, count = dedup(ids)
+    experts[47] = count
+    return experts, masks, slots, count
 
 
 def bf16_rne(x):
@@ -46,9 +54,9 @@ def quant(x):
     xb = bf16_rne(x)
     g = xb.reshape(*xb.shape[:-1], -1, 128)
     amax = np.abs(g).max(-1)
-    s = (np.maximum(amax, np.float32(1e-10)) * np.float32(1 / 448)).astype(np.float32)
+    s = (np.maximum(amax, np.float32(1e-10)) * np.float32(1 / 240)).astype(np.float32)
     inv = (np.float32(1) / s).astype(np.float32)
-    q = np.clip(g * inv[..., None], -448, 448).astype(np.float32).astype(F8).astype(np.float32)
+    q = np.clip(g * inv[..., None], -240, 240).astype(np.float32).astype(F8).astype(np.float32)
     return q.reshape(xb.shape), s
 
 

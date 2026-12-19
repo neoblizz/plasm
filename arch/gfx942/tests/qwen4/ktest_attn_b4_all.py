@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""ktest_attn_b4_all.py - FP32-oracle & baseline-exact accuracy + cold-VRAM timing on GPU 65 for:
-  1. k_qk_gqa_dense_b4.asm (1-dispatch zero-barrier fused QK-norm+RoPE+KV+IDX+Dense GQA)
+"""Dense B4/B8 and sparse B4 attention accuracy, plus B4 cold-VRAM timing:
+  1. k_qk_gqa_dense_b{4,8}.asm (fused QK-norm+RoPE+KV+IDX+Dense GQA)
   2. k_idx_select_b4_v2.asm (adaptive 8-wave QSA indexer top-512 block selection)
   3. k_gqa_idx_b4_v3.asm    (128-WG 1-burst Q+K+V_lo+V_hi MFMA-HiLo GQA sparse & dense)
 vs current FP8 MTP_K=3 B=4 baselines (k_qk_norm_rope -DIDX, k_idx_select, k_gqa_gate_fast -DLONG -DIDX)."""
@@ -12,14 +12,17 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ktest"))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "gdn"))
+import idx_test as idx
+from ktest import Job, Kernarg
+
 HERE = Path(__file__).resolve().parent
 Q4 = HERE.parents[1] / "engines" / "qwen4"
 KDIR = Q4 / "kernels"
 # NASM search path, as NASM_INC in the Makefiles: the kernels %include these by bare name
 ROOT = Path(__file__).resolve().parents[4]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx942/runtime", "tools/prof", "serving")]
-sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg
 
 ATTN_SCALE = float(np.uint32(0x3D800000).view(np.float32))
 ROPE_LOG2_THETA = float(np.uint32(0x41BA0727).view(np.float32))
@@ -50,11 +53,11 @@ def make_inv_freq() -> np.ndarray:
 
 
 def fp32_gqa_oracle(Q, K_u16, V_u16, gate, seq_len, mask_bytes=None):
-    """Exact FP64/FP32 GQA reference for B=4, 16 Q heads, 2 KV heads, D=256."""
+    """FP64 GQA reference for 16 Q heads, 2 KV heads, D=256."""
     Kf = bf16_u16_to_f32(K_u16).astype(np.float64)
     Vf = bf16_u16_to_f32(V_u16).astype(np.float64)
-    out = np.zeros((4, 16, 256), dtype=np.float64)
-    for t in range(4):
+    out = np.zeros(Q.shape, dtype=np.float64)
+    for t in range(len(Q)):
         L = seq_len + t
         if mask_bytes is not None:
             V = struct.unpack_from("<I", mask_bytes, t * 4096)[0]
@@ -127,6 +130,10 @@ def compile_all(out_dir: Path):
         out_dir / "dense_b4_nch2.bin",
         ["-DMAX_NCH=4", "-DNCH1_LIM=128", "-DNCH2_LIM=384"],
     )
+    bins["base_qkn_b8"] = nasm_build(KDIR / "k_qk_norm_rope_idx_b8.asm", out_dir / "base_qkn_b8.bin")
+    bins["dense_b8"] = nasm_build(
+        KDIR / "k_qk_gqa_dense_b8.asm", out_dir / "dense_b8.bin", ["-DMAX_NCH=4", "-DNCH1_LIM=256", "-DNCH2_LIM=768"]
+    )
     bins["idx_sel_b4"] = nasm_build(KDIR / "k_idx_select_b4_v2.asm", out_dir / "idx_sel_b4.bin")
     bins["gqa_v3_sp16"] = nasm_build(
         KDIR / "k_gqa_idx_b4_v3.asm", out_dir / "gqa_v3_sp16.bin", ["-DMAX_NCH=16", "-DSP_NCH=16"]
@@ -137,31 +144,60 @@ def compile_all(out_dir: Path):
     return bins
 
 
-def build_acc(out_dir: Path, bins):
-    rng = np.random.default_rng(9001)
-    j = Job()
-    kb_base_qkn = j.blob(bins["base_qkn_idx"].read_bytes())
-    kb_base_sel = j.blob(bins["base_idx_sel"].read_bytes())
-    kb_base_gqa = j.blob(bins["base_gqa_idx"].read_bytes())
-    kb_dense = j.blob(bins["dense_b4"].read_bytes())
-    kb_sel = j.blob(bins["idx_sel_b4"].read_bytes())
-    kb_gqa = j.blob(bins["gqa_v3_sp16"].read_bytes())
+def index_reference(projection, query_norm, key_norm):
+    """Index queries and complete four-token key groups starting at position zero."""
+    rounded = idx.bf16r(projection)
+    queries = np.vstack([idx.norm_rope(row[:512].reshape(4, 128), query_norm, pos) for pos, row in enumerate(rounded)])
+    groups = rounded[:, 512:].reshape(-1, 4, 128)
+    pooled = idx.bf16r(((groups[:, 0] + groups[:, 1]) + (groups[:, 2] + groups[:, 3])) * np.float32(0.25))
+    keys = np.stack([idx.norm_rope(row, key_norm, block * 4) for block, row in enumerate(pooled)])
+    return queries, keys
 
-    # ---- 1. k_qk_gqa_dense_b4 accuracy (vs base_qkn_idx + base_gqa_idx AND FP32 oracle!) ----
+
+def build_dense(job, bins, kb_base_gqa, batch, rng):
+    kb_base_qkn = job.blob(bins["base_qkn_idx" if batch == 4 else "base_qkn_b8"].read_bytes())
+    kb_dense = job.blob(bins[f"dense_b{batch}"].read_bytes())
+    h1_off = 0 if batch == 4 else 256 * 1024
+    out_bytes = h1_off + 4 * 16 * 256 * 4
+
+    def tokens(data):
+        if not h1_off:
+            return job.buf(data)
+        halves = bytearray(h1_off + data[:4].nbytes)
+        halves[: data[:4].nbytes] = data[:4].tobytes()
+        halves[h1_off:] = data[4:].tobytes()
+        return job.buf(halves)
+
     dense_meta = []
-    b_ws_d_base = j.buf(0x308000)
-    b_ws_d_new = j.buf(0x308000)
+    b_ws_d_base = job.buf(0x308000)
+    b_ws_d_new = job.buf(0x308000)
     inv_freq = make_inv_freq()
-    for base_pos in (0, 3, 63, 128, 255, 512, 1024, 1500):
+    positions = (0, 3, 63, 128, 255, 512, 1024, 1500) if batch == 4 else (0, 3, 248, 255, 760, 767, 1024, 2034)
+    cases = [(pos, None) for pos in positions] + [(0, 512), (0, 128)]
+    for base_pos, gamma in cases:
+        if gamma is not None:
+            rng = np.random.default_rng(2051 if gamma == 128 else 9400 + batch)
         Lmax = base_pos + 16
-        Qfull = (rng.standard_normal((4, 16, 512)) * 0.5).astype(np.float32)
-        Kin = (rng.standard_normal((4, 2, 256)) * 0.5).astype(np.float32)
-        Vin = (rng.standard_normal((4, 2, 256)) * 0.5).astype(np.float32)
+        Qfull = (rng.standard_normal((batch, 16, 512)) * 0.5).astype(np.float32)
+        Kin = (rng.standard_normal((batch, 2, 256)) * 0.5).astype(np.float32)
+        Vin = (rng.standard_normal((batch, 2, 256)) * 0.5).astype(np.float32)
         qn = (0.5 + rng.random(256)).astype(np.float32)
         kn = (0.5 + rng.random(256)).astype(np.float32)
-        qk_idx = (rng.standard_normal((4, 640)) * 0.5).astype(np.float32)
+        qk_idx = (rng.standard_normal((batch, 640)) * 0.5).astype(np.float32)
         iqn = (0.5 + rng.random(128)).astype(np.float32)
         ikn = (0.5 + rng.random(128)).astype(np.float32)
+        probe = None
+        if gamma == 512:
+            qk_idx.fill(1)
+            iqn = np.tile([512, -512], 64).astype(np.float32)
+            iqn[64:] *= -1
+            ikn = -iqn
+            expected = np.frombuffer(b"\x7f\xff" * 32 + b"\xff\x7f" * 32, np.uint8)
+            probe = gamma, expected, expected ^ 0x80
+        elif gamma == 128:
+            iqn.fill(gamma)
+            ikn.fill(gamma)
+            probe = gamma, *index_reference(qk_idx, iqn, ikn)
 
         Kc_init = f32_to_bf16_u16((rng.standard_normal((Lmax, 2, 256)) * 0.4).astype(np.float32))
         Vc_init = f32_to_bf16_u16((rng.standard_normal((Lmax, 2, 256)) * 0.4).astype(np.float32))
@@ -170,19 +206,19 @@ def build_acc(out_dir: Path, bins):
         ring_bf = f32_to_bf16_u16((rng.standard_normal((16, 128)) * 0.4).astype(np.float32))
         idx_lay_init[0x40000:0x41000] = ring_bf.tobytes()
 
-        iq_init = bytearray(0x880)
-        iq_init[0x800:0x880] = inv_freq.tobytes()
+        iq_init = bytearray(h1_off + 0x880)
+        if gamma != 512:
+            iq_init[0x800:0x880] = (idx.INV_FREQ if gamma == 128 else inv_freq).tobytes()
 
-        b_Qfull, b_Kin, b_Vin = j.buf(Qfull), j.buf(Kin), j.buf(Vin)
-        b_qn, b_kn = j.buf(qn), j.buf(kn)
-        b_qk, b_iqn, b_ikn = j.buf(qk_idx), j.buf(iqn), j.buf(ikn)
+        b_Qfull, b_Kin, b_Vin = tokens(Qfull), tokens(Kin), tokens(Vin)
+        b_qn, b_kn = job.buf(qn), job.buf(kn)
+        b_qk, b_iqn, b_ikn = tokens(qk_idx), job.buf(iqn), job.buf(ikn)
 
         # Baseline buffers
-        b_Qtmp = j.buf(4 * 16 * 256 * 4)
-        b_Gtmp = j.buf(4 * 16 * 256 * 4)
-        b_Kc_b, b_Vc_b = j.buf(Kc_init.copy()), j.buf(Vc_init.copy())
-        b_iq_b, b_il_b = j.buf(bytes(iq_init)), j.buf(bytes(idx_lay_init))
-        b_out_b = j.buf(4 * 16 * 256 * 4)
+        b_Qtmp, b_Gtmp = job.buf(out_bytes), job.buf(out_bytes)
+        b_Kc_b, b_Vc_b = job.buf(Kc_init), job.buf(Vc_init)
+        b_iq_b, b_il_b = job.buf(iq_init), job.buf(idx_lay_init)
+        b_out_b = job.buf(out_bytes)
 
         ka_qkn = (
             Kernarg()
@@ -202,27 +238,30 @@ def build_acc(out_dir: Path, bins):
             .ptr(b_ikn)
             .ptr(b_iq_b)
             .ptr(b_il_b)
-            .u64(0)
+            .u32(h1_off)
+            .u32(0)
         )
-        j.launch(kb_base_qkn, ka_qkn, grid_x=4 * 32 * 256, block_x=256, lds=1024, queued=False)
-        ka_gqa_b = (
-            Kernarg()
-            .ptr(b_out_b)
-            .ptr(b_Qtmp)
-            .ptr(b_Kc_b)
-            .ptr(b_Vc_b)
-            .ptr(b_Gtmp)
-            .u32(base_pos + 1)
-            .f32(ATTN_SCALE)
-            .ptr(b_ws_d_base)
-            .u64(0)
-        )
-        j.launch(kb_base_gqa, ka_gqa_b, grid_x=4 * 2 * 32 * 512, block_x=512, lds=40960, queued=False)
+        job.launch(kb_base_qkn, ka_qkn, grid_x=batch * 32 * 256, block_x=256, lds=1024)
+        for half in range(batch // 4):
+            offset = half * h1_off
+            ka_gqa_b = (
+                Kernarg()
+                .ptr(b_out_b + offset)
+                .ptr(b_Qtmp + offset)
+                .ptr(b_Kc_b)
+                .ptr(b_Vc_b)
+                .ptr(b_Gtmp + offset)
+                .u32(base_pos + half * 4 + 1)
+                .f32(ATTN_SCALE)
+                .ptr(b_ws_d_base)
+                .u64(0)
+            )
+            job.launch(kb_base_gqa, ka_gqa_b, grid_x=4 * 2 * 32 * 512, block_x=512, lds=40960)
 
         # New fused k_qk_gqa_dense_b4 buffers
-        b_Kc_n, b_Vc_n = j.buf(Kc_init.copy()), j.buf(Vc_init.copy())
-        b_iq_n, b_il_n = j.buf(bytes(iq_init)), j.buf(bytes(idx_lay_init))
-        b_out_n = j.buf(4 * 16 * 256 * 4)
+        b_Kc_n, b_Vc_n = job.buf(Kc_init), job.buf(Vc_init)
+        b_iq_n, b_il_n = job.buf(iq_init), job.buf(idx_lay_init)
+        b_out_n = job.buf(out_bytes)
         ka_n = (
             Kernarg()
             .ptr(b_out_n)
@@ -241,10 +280,10 @@ def build_acc(out_dir: Path, bins):
             .ptr(b_ikn)
             .ptr(b_iq_n)
             .ptr(b_il_n)
-            .u32(0)
+            .u32(h1_off)
             .f32(ATTN_SCALE)
         )
-        j.launch(kb_dense, ka_n, grid_x=(40 + 4 * 64) * 512, block_x=512, lds=9280, queued=False)
+        job.launch(kb_dense, ka_n, grid_x=batch * (10 + 4 * 16) * 512, block_x=512, lds=9280)
 
         dense_meta.append(
             (
@@ -263,15 +302,29 @@ def build_acc(out_dir: Path, bins):
                 b_Qtmp,
                 b_Gtmp,
                 b_ws_d_new,
+                batch,
+                h1_off,
+                probe,
             )
         )
+    return dense_meta
+
+
+def build_acc(out_dir: Path, bins):
+    rng = np.random.default_rng(9001)
+    j = Job()
+    kb_base_sel = j.blob(bins["base_idx_sel"].read_bytes())
+    kb_base_gqa = j.blob(bins["base_gqa_idx"].read_bytes())
+    kb_sel = j.blob(bins["idx_sel_b4"].read_bytes())
+    kb_gqa = j.blob(bins["gqa_v3_sp16"].read_bytes())
+    dense_meta = build_dense(j, bins, kb_base_gqa, 4, rng)
+    dense_meta.extend(build_dense(j, bins, kb_base_gqa, 8, np.random.default_rng(9002)))
 
     # ---- 2. k_idx_select_b4_v2 accuracy (0-byte-diff vs base_idx_sel!) ----
     sel_meta = []
     b_ws_sel_b = j.buf(0x8100)
     b_ws_sel_n = j.buf(0x8100)
     for base_pos in (1000, 2050, 2052, 2767, 4096, 8184):
-        # Random valid FP8 E4M3 bytes (avoid NaN 0x7F/0xFF by masking exponent bits)
         q_fp8 = (
             rng.integers(0, 120, size=(4, 4, 128), dtype=np.uint8)
             | (rng.integers(0, 2, size=(4, 4, 128), dtype=np.uint8) << 7)
@@ -280,6 +333,8 @@ def build_acc(out_dir: Path, bins):
             rng.integers(0, 120, size=(2048, 128), dtype=np.uint8)
             | (rng.integers(0, 2, size=(2048, 128), dtype=np.uint8) << 7)
         ).astype(np.uint8)
+        q_fp8[q_fp8 == 0x80] = 0
+        kc_fp8[kc_fp8 == 0x80] = 0
         b_q, b_kc = j.buf(q_fp8), j.buf(kc_fp8)
         b_m_b = j.buf(4 * 4096)
         b_m_n = j.buf(4 * 4096)
@@ -345,7 +400,7 @@ def build_acc(out_dir: Path, bins):
             mb, b_mask = None, 0
         ka = Kernarg().ptr(b_out).ptr(b_Q).ptr(b_K).ptr(b_V).ptr(b_G).u32(seq_len).f32(ATTN_SCALE).ptr(b_ws_gqa)
         ka = ka.ptr(b_mask) if use_mask else ka.u64(0)
-        j.launch(kb_gqa, ka, grid_x=128 * 512, block_x=512, lds=115712, queued=False)
+        j.launch(kb_gqa, ka, grid_x=128 * 512, block_x=512, lds=65536, queued=False)
         ref = fp32_gqa_oracle(Q, K_u16, V_u16, G, seq_len, mb)
         gqa_meta.append((cname, b_out, ref, b_ws_gqa))
 
@@ -361,7 +416,7 @@ def check_acc(out_dir: Path):
     dense_meta, sel_meta, gqa_meta = np.load(out_dir / "attn_acc_meta.npy", allow_pickle=True)
     ok_all = True
 
-    print("=== 1. k_qk_gqa_dense_b4 ACCURACY ===")
+    print("=== 1. k_qk_gqa_dense_b4/b8 ACCURACY ===")
     for (
         base_pos,
         Lmax,
@@ -378,11 +433,17 @@ def check_acc(out_dir: Path):
         b_Qtmp,
         b_Gtmp,
         b_ws,
+        batch,
+        h1_off,
+        probe,
     ) in dense_meta:
-        ob = Job.view(out, b_ob, np.float32, 4 * 16 * 256).reshape(4, 16, 256)
-        on = Job.view(out, b_on, np.float32, 4 * 16 * 256).reshape(4, 16, 256)
-        Qt = Job.view(out, b_Qtmp, np.float32, 4 * 16 * 256).reshape(4, 16, 256)
-        Gt = Job.view(out, b_Gtmp, np.float32, 4 * 16 * 256).reshape(4, 16, 256)
+
+        def read_heads(offset):
+            halves = [Job.view(out, offset + half * h1_off, np.float32, 4 * 16 * 256) for half in range(batch // 4)]
+            return np.concatenate(halves).reshape(batch, 16, 256)
+
+        ob, on = read_heads(b_ob), read_heads(b_on)
+        Qt, Gt = read_heads(b_Qtmp), read_heads(b_Gtmp)
         Kb = Job.view(out, b_Kb, np.uint16, Lmax * 2 * 256).reshape(Lmax, 2, 256)
         Kn = Job.view(out, b_Kn, np.uint16, Lmax * 2 * 256).reshape(Lmax, 2, 256)
         Vb = Job.view(out, b_Vb, np.uint16, Lmax * 2 * 256).reshape(Lmax, 2, 256)
@@ -392,22 +453,44 @@ def check_acc(out_dir: Path):
         k_diff = int(np.sum(Kb != Kn))
         k_max_lsb = int(np.max(np.abs(Kb.astype(np.int32) - Kn.astype(np.int32)))) if k_diff > 0 else 0
         v_diff = int(np.sum(Vb != Vn))
-        iq_diff = sum(a != b for a, b in zip(out[b_iqb : b_iqb + 0x800], out[b_iqn : b_iqn + 0x800]))
+        iq_diff = np.count_nonzero(
+            Job.view(out, b_iqb, np.uint8, h1_off + 0x880) != Job.view(out, b_iqn, np.uint8, h1_off + 0x880)
+        )
+        queries = np.concatenate(
+            [Job.view(out, b_iqn + half * h1_off, np.uint8, 0x800) for half in range(batch // 4)]
+        ).reshape(-1, 128)
+        keys = Job.view(out, b_iln + (base_pos // 4) * 128, np.uint8, (batch // 4) * 128).reshape(-1, 128)
+        index_nans = np.count_nonzero(queries == 0x80) + np.count_nonzero(keys == 0x80)
+        probe_ok = True
+        if probe is not None:
+            gamma, query_ref, key_ref = probe
+            for stream, actual, expected in (("Q", queries, query_ref), ("K", keys, key_ref)):
+                positive = np.count_nonzero(actual == 0x7F)
+                negative = np.count_nonzero(actual == 0xFF)
+                mismatches = np.count_nonzero(actual != expected)
+                probe_ok &= positive > 0 and negative > 0 and mismatches == 0
+                print(
+                    f"  B={batch} FNUZ gamma={gamma} {stream}={actual.size} "
+                    f"+240/-240={positive}/{negative} mismatches={mismatches}"
+                )
         il_diff = sum(a != b for a, b in zip(out[b_ilb : b_ilb + 0x41000], out[b_iln : b_iln + 0x41000]))
         max_vs_ref = float(np.max(np.abs(on - ref)))
         max_vs_base = float(np.max(np.abs(on - ob)))
-        ctr_max = int(Job.view(out, b_ws, np.uint32, 64).max())
+        ctr_max = int(Job.view(out, b_ws, np.uint32, batch * 16).max())
         ok = (
             k_max_lsb <= 1
             and k_diff <= 2
             and v_diff == 0
             and iq_diff == 0
+            and index_nans == 0
+            and probe_ok
             and il_diff == 0
             and max_vs_ref < 5e-4
+            and max_vs_base < 5e-4
             and ctr_max == 0
         )
         print(
-            f"  pos={base_pos:4d} max_ref={max_vs_ref:.2e} max_base={max_vs_base:.2e} "
+            f"  B={batch} pos={base_pos:4d} max_ref={max_vs_ref:.2e} max_base={max_vs_base:.2e} index_nan={index_nans} "
             f"K(lsb={k_max_lsb})/V/iq/il_diff={k_diff}/{v_diff}/{iq_diff}/{il_diff} ctr={ctr_max} {'PASS' if ok else 'FAIL'}"
         )
         ok_all &= ok
@@ -433,8 +516,9 @@ def check_acc(out_dir: Path):
         print(f"  {cname:14s} max_abs={mabs:.2e} rms={rms:.2e} nans={nans} ctr={ctr_max} {'PASS' if ok else 'FAIL'}")
         ok_all &= ok
 
-    assert ok_all, "ATTENTION ACCURACY FAILED!"
-    print("ALL B=4 ATTENTION ACCURACY TESTS PASS!")
+    if not ok_all:
+        raise SystemExit("ATTENTION ACCURACY FAILED!")
+    print("ALL B4/B8 ATTENTION ACCURACY TESTS PASS!")
 
 
 def build_time(out_dir: Path, bins):
@@ -575,8 +659,8 @@ def build_time(out_dir: Path, bins):
         mb = make_sparse_mask_b4(seq_len)
         for gtag, bname, grid_x, lds in [
             ("base_gqa", "base_gqa_idx", 4 * 2 * 32 * 512, 40960),
-            ("new_sp16", "gqa_v3_sp16", 128 * 512, 115712),
-            ("new_sp8", "gqa_v3_sp8", 64 * 512, 115712),
+            ("new_sp16", "gqa_v3_sp16", 128 * 512, 65536),
+            ("new_sp8", "gqa_v3_sp8", 64 * 512, 65536),
         ]:
             j = Job()
             kb = j.blob(bins[bname].read_bytes())

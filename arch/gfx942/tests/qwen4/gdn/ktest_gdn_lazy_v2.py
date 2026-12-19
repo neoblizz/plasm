@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """ktest_gdn_lazy_v2.py - 10-step bit-exactness (0 ULP) and 30-layer cold-HBM benchmark harness
-for k_gdn_conv_delta_b8_lazy_v2.asm vs k_gdn_conv_delta_b8_lazy.asm on MI355X (gfx950)."""
+for k_gdn_conv_delta_b8_lazy_v2.asm vs its SC1, late-store, early-load variant on MI300X (gfx942)."""
 
 import pickle
 import struct
@@ -64,7 +64,8 @@ times (256 - 64) db 0
 
 def build_corr10(out_dir: Path, v1_bin: Path, v2_bin: Path):
     """10 consecutive speculative steps with varying n_commit = [0, 1, 2, 3, 5, 8, 4, 1, 8, 3],
-    ping-ponging D_buf_0 <-> D_buf_1 and updating S_base in-place, comparing v2 vs v1 (0 ULP!)."""
+    ping-ponging D_buf_0 <-> D_buf_1 and updating S_base in-place. Cross-check
+    both schedules against eight explicit checkpoints from the eager kernel."""
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(202612142)
 
@@ -124,14 +125,17 @@ def build_corr10(out_dir: Path, v1_bin: Path, v2_bin: Path):
     S_base = j.scratch(0x200000)
     D_buf = [j.scratch(D_BUF_STRIDE), j.scratch(D_BUF_STRIDE)]
 
+    def inputs(step):
+        enqueue_copy(sc_qkvz, img_qkvz_h0[step], 4 * 49152)
+        enqueue_copy(sc_qkvz + ACT_H1_OFF, img_qkvz_h1[step], 4 * 49152)
+        enqueue_copy(sc_ba, img_ba_h0[step], 4 * 256)
+        enqueue_copy(sc_ba + ACT_H1_OFF, img_ba_h1[step], 4 * 256)
+
     def run_seq(kb, ctr, cap):
         enqueue_copy(S_base, img_S0, 0x200000)
         enqueue_copy(D_buf[0] + D_OFF_CONV, img_cst0, 0x18000)
         for s in range(N_STEPS):
-            enqueue_copy(sc_qkvz, img_qkvz_h0[s], 4 * 49152)
-            enqueue_copy(sc_qkvz + ACT_H1_OFF, img_qkvz_h1[s], 4 * 49152)
-            enqueue_copy(sc_ba, img_ba_h0[s], 4 * 256)
-            enqueue_copy(sc_ba + ACT_H1_OFF, img_ba_h1[s], 4 * 256)
+            inputs(s)
 
             d_in = D_buf[s & 1]
             d_out = D_buf[(s + 1) & 1]
@@ -162,18 +166,43 @@ def build_corr10(out_dir: Path, v1_bin: Path, v2_bin: Path):
     run_seq(k_v1, ctr_v1, cap_v1)
     run_seq(k_v2, ctr_v2, cap_v2)
 
+    eager = assemble(KDIR / "k_gdn_conv_delta_b4.asm", out_dir / "eager_b8.bin", ["-DB8", "-DF32OUT"])
+    kernel = j.blob(eager.read_bytes())
+    counters = j.buf(np.zeros(1280, np.uint8))
+    arena = j.scratch(0x10000000 + 4 * 0x220000)
+    slots = [arena + half * 0x10000000 + token * 0x220000 for half in range(2) for token in range(4)]
+    state = j.scratch(0x220000)
+    enqueue_copy(state, img_S0, 0x200000)
+    enqueue_copy(state + 0x200000, img_cst0, 0x18000)
+    cap_eager = []
+    for step, count in enumerate(N_COMMIT_SEQ):
+        if count:
+            enqueue_copy(state, slots[count - 1], 0x218000)
+        inputs(step)
+        args = Kernarg().ptr(sc_out_bf16).ptr(sc_qkv_conv).ptr(sc_qkvz + 32768).ptr(sc_ba)
+        args = args.ptr(state).ptr(img_dt).ptr(img_sa).ptr(img_sn)
+        for checkpoint in slots[:4]:
+            args = args.ptr(checkpoint)
+        args = args.ptr(state + 0x200000).ptr(img_cw).u64(0x200000).ptr(counters)
+        j.launch(kernel, args, grid_x=256 * 256, block_x=256, lds=7424, queued=True)
+        capture = {"out": j.buf(8 * 16384), "state": j.buf(0x218000)}
+        enqueue_copy(capture["out"], sc_out_bf16, 4 * 16384)
+        enqueue_copy(capture["out"] + 4 * 16384, sc_out_bf16 + ACT_H1_OFF, 4 * 16384)
+        enqueue_copy(capture["state"], state, 0x218000)
+        cap_eager.append(capture)
+
     j.write(out_dir / "job_corr10.bin")
-    (out_dir / "corr10_meta.pkl").write_bytes(pickle.dumps((N_COMMIT_SEQ, cap_v1, cap_v2)))
+    (out_dir / "corr10_meta.pkl").write_bytes(pickle.dumps((N_COMMIT_SEQ, cap_v1, cap_v2, cap_eager)))
     print(
         f"Built 10-step corr job: image={len(j.img) >> 20} MiB, scratch={j.scratch_used >> 20} MiB, launches={len(j.launches)}"
     )
 
 
 def check_corr10(out_dir: Path):
-    n_commit_seq, cap_v1, cap_v2 = pickle.loads((out_dir / "corr10_meta.pkl").read_bytes())
+    n_commit_seq, cap_v1, cap_v2, cap_eager = pickle.loads((out_dir / "corr10_meta.pkl").read_bytes())
     out = (out_dir / "out_corr10.bin").read_bytes()
     ok = True
-    print("=== 10-STEP BIT-EXACTNESS: k_gdn_conv_delta_b8_lazy_v2 vs k_gdn_conv_delta_b8_lazy ===")
+    print("=== 10-STEP BIT-EXACTNESS: k_gdn_conv_delta_b8_lazy_v2 vs SC1, late-store, early-load ===")
     print(f"    n_commit sequence: {n_commit_seq}")
     for s, nc in enumerate(n_commit_seq):
         y1 = Job.view(out, cap_v1[s]["out_bf16"], np.uint16, 8 * 4096)
@@ -189,13 +218,22 @@ def check_corr10(out_dir: Path):
         ym = float(np.max(np.abs(bf16_u16_to_f32(y2) - bf16_u16_to_f32(y1))))
         Sm = float(np.max(np.abs(S2.view(F32) - S1.view(F32))))
         cm = float(np.max(np.abs(c2.view(F32) - c1.view(F32))))
-        step_ok = (yd == 0) and (Sd == 0) and (cd == 0)
+        ref = cap_eager[s]
+        out_ref = Job.view(out, ref["out"], F32, 8 * 4096)
+        state_ref = Job.view(out, ref["state"], F32, 32 * 128 * 128)
+        conv_ref = Job.view(out, ref["state"] + 0x200000, np.uint32, 3 * 8192)
+        state_err = np.max(np.abs(state_ref - S2.view(F32)))
+        conv_mism = np.count_nonzero(conv_ref != c2)
+        half_ulp = np.ldexp(1.0, np.frexp(out_ref)[1] - 9)
+        out_err = np.max(np.abs(bf16_u16_to_f32(y2) - out_ref) - half_ulp)
+        step_ok = yd == Sd == cd == conv_mism == 0 and state_err < 5e-5 and out_err < 5e-5
         ok &= step_ok
         print(
             f"  Step {s:2d} (n_commit={nc}): "
             f"out_bf16 mism={yd} max={ym:.1e} | "
             f"S_base mism={Sd} max={Sm:.1e} | "
-            f"conv mism={cd} max={cm:.1e}  {'PASS (0 ULP)' if step_ok else 'FAIL'}"
+            f"conv mism={cd} max={cm:.1e} | eager S={state_err:.2e} conv_mism={conv_mism} "
+            f"out_over_half_ulp={out_err:.2e}  {'PASS (0 ULP)' if step_ok else 'FAIL'}"
         )
     print("ALL 10 STEPS 100% BIT-EXACT (0 ULP)!" if ok else "VERIFICATION FAILED!")
     sys.exit(0 if ok else 1)
@@ -311,6 +349,11 @@ if __name__ == "__main__":
     v1b = Path(sys.argv[3]) if len(sys.argv) > 3 else d / "k_gdn_conv_delta_b8_lazy.bin"
     v2b = Path(sys.argv[4]) if len(sys.argv) > 4 else d / "k_gdn_conv_delta_b8_lazy_v2.bin"
     if mode == "build_corr10":
+        d.mkdir(parents=True, exist_ok=True)
+        if len(sys.argv) <= 3:
+            assemble(KDIR / "k_gdn_conv_delta_b8_lazy_v2.asm", v1b, ["-DEP_SC0=0", "-DSTORE_S_EARLY=0", "-DLATE_D_LD=0"])
+        if len(sys.argv) <= 4:
+            assemble(KDIR / "k_gdn_conv_delta_b8_lazy_v2.asm", v2b)
         build_corr10(d, v1b, v2b)
     elif mode == "check_corr10":
         check_corr10(d)

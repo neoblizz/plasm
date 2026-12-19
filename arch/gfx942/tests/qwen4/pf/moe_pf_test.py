@@ -9,7 +9,7 @@ Pass rules:
   sort: cnt, off, ntile and the tile table equal numpy; for every expert the set
         of picks in pick[off[e] .. off[e+1]) equals numpy (order inside one expert
         is free: LDS atomics).
-  xq:   vs numpy quant() of test/moe/fp8_test.py (bf16 RNE, s = max(amax, 1e-10)/448,
+  xq:   vs numpy quant() of test/moe/fp8_test.py (bf16 RNE, s = max(amax, 1e-10)/240,
         x * (1/s) with IEEE division there, v_rcp_f32 here): scales bit-identical,
         <= 0.1 % of the bytes differ, and those by one e4m3 step.
   red:  vs float64 sum_s w y: max |d| <= 1e-6 * max sum_s |w y|.
@@ -141,7 +141,7 @@ def check(name):
             # one e4m3 step: adjacent codes (same sign) differ by 1 in the byte
             step = np.abs(gq.astype(np.int32) - qrb.astype(np.int32)).max() if nb else 0
             sok = np.array_equal(gs.view(np.uint32), sr.view(np.uint32))
-            good = sok and nb <= 1e-3 * T * 2048 and step <= 1
+            good = sok and not np.any(gq == 0x80) and nb <= 1e-3 * T * 2048 and step <= 1
             ok &= good
             print(
                 f"xq   T={T:5d}: scales identical {sok}, bytes differ {nb} (max code step {step}), "
@@ -159,6 +159,7 @@ def check(name):
             print(f"red  T={T:5d}: max err {err:.3e} (bound {1e-6 * sc:.3e}) {'ok' if good else 'FAIL'}")
         ok &= good
     print("PASS" if ok else "FAIL")
+    return ok
 
 
 if __name__ == "__main__":
@@ -166,4 +167,4 @@ if __name__ == "__main__":
         (JOBS / sys.argv[2]).mkdir(parents=True, exist_ok=True)
         build(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "check")
     else:
-        check(sys.argv[2])
+        sys.exit(0 if check(sys.argv[2]) else 1)

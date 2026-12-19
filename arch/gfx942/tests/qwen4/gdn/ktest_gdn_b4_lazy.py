@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ktest_gdn_b4_lazy.py - 10-step bit-exactness / accuracy verification (BF16OUT & F32OUT,
 both EP_SC0=1 and EP_SC0=0) vs exact FP64 & k_gdn_conv_delta_b4_f32 baseline, plus
-30-layer & cold-VRAM benchmark harness for k_gdn_conv_delta_b4_lazy.asm on MI355X (gfx950).
+30-layer & cold-VRAM benchmark harness for k_gdn_conv_delta_b4_lazy.asm on MI300X (gfx942).
 
 Usage (inside build container):
   python3 test/gdn/ktest_gdn_b4_lazy.py build_corr10 <out_dir>
@@ -58,7 +58,7 @@ def assemble(src: Path, dst: Path, defs=(), verify=True):
     assert sz <= 8192, f"{dst.name} size {sz} > 8192!"
     if verify:
         r = subprocess.run(
-            [sys.executable, RDNA, "--arch", "gfx950", "--objdump", OBJDUMP, "--skip-desc", "256", str(dst)],
+            [sys.executable, RDNA, "--arch", "gfx942", "--objdump", OBJDUMP, "--skip-desc", "256", str(dst)],
             check=True,
             capture_output=True,
             text=True,
@@ -289,7 +289,7 @@ def check_corr10(out_dir: Path):
             f"{'PASS' if step_ok else 'FAIL'}"
         )
     print(
-        "ALL 10 STEPS 100% VERIFIED (0-ULP SC0==SC1 & BF16==RNE(F32), EXACT MATCH vs old_b4_f32)!"
+        "ALL 10 STEPS VERIFIED (0-ULP SC0==SC1 & BF16==RNE(F32), F32 vs eager within 5e-5)!"
         if ok
         else "VERIFICATION FAILED!"
     )

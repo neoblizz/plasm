@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Real-weights 30-step full 5-layer VRAM determinism & accuracy verification for DFlash2-Turbo v3!
+"""DFlash2: wrap a 2048-token ring, then verify 30 steps across all five draft layers.
 
-Runs on GPU 1 (PCI 15 / renderD152) ONLY using real /data/models/qwen4-dflash2/dflash2_gfx950_q8_0.bin:
-  1. Run A vs Run B (30 steps x 17 dispatches = 510 dispatches each = 1,020 total, wrapping KV ring > 2048):
-     checks 0 bit diffs across all 13 state/output tensors + exact bar_ctr integrity.
-  2. v3 (12+5=17 dispatches/step) vs v2+quant+embed (14+5=19 dispatches/step) across 30 full 5-layer steps:
-     checks 100% bit-exact match (cos=1.00000000, 0 diffs!).
-  3. v3 vs v14 reference kernels (k_df_gemv_norm, k_df_kv_fused, k_df_pre_attn_fused, k_df_attn, k_df_ffn_up_mfma):
-     checks X cos >= 0.99995 and hp cos >= 0.99989!
+Set DF_BLOB to the packed df_pack.py output (synthetic taps, anchor and mask
+embeddings, real packed drafter weights). Use --build-only on the assembler
+host and --no-build on the GPU node, or assemble and run in a single invocation.
+For the suite, use build to emit both ver_*.bin jobs, run them with ktest,
+then check the matching ver_*.out files. Both phases need the same DF_BLOB.
+Check the v3 state bitwise against both a repeat and a split-input run. The
+latter uses separate k_quant_q8_1 and k_tok_embed dispatches instead of the
+fused input stages (the historical v2 sources are not part of the tree).
+Compare final X and hp against the independent, unrepacked v14 pipeline.
 """
 
 import argparse
@@ -31,36 +33,37 @@ from ktest import Job, Kernarg
 
 kt.SCRATCH_BASE = 768 << 20
 DF_RING = 2 << 20
-BLOB_PATH = Path("/data/models/qwen4-dflash2/dflash2_gfx950_q8_0.bin")
-BDIR = HERE / "_v3_bins"
-JDIR = Path("/tmp/df_v3_jobs")
+BLOB_PATH = Path(os.environ.get("DF_BLOB", ROOT / "models" / "qwen4-dflash2" / "dflash2_gfx950_q8_0.bin"))
+JDIR = HERE / "jobs" / "df_v3_verify"
+BDIR = JDIR / "bins"
+KERNELS = (
+    "k_quant_q8_1",
+    "k_tok_embed",
+    "k_df_repack_q8_mfma",
+    "k_df_absorb_split",
+    "k_df_emb_pre_split",
+    "k_df_absorb_v3",
+    "k_df_emb_pre_v3",
+    "k_df_attn_v3",
+    "k_df_o_ffn_v3",
+    "k_df_dn_pre_v3",
+    "k_df_gemv_norm",
+    "k_df_kv_fused",
+    "k_df_pre_attn_fused",
+    "k_df_attn",
+    "k_df_ffn_up_mfma",
+    "k_df_norm",
+)
 
 
 def build_bins():
     BDIR.mkdir(parents=True, exist_ok=True)
-    needed = [
-        "k_quant_q8_1",
-        "k_tok_embed",
-        "k_df_repack_q8_mfma",
-        "k_df_absorb_v2",
-        "k_df_emb_pre_v2",
-        "k_df_attn_v2",
-        "k_df_o_ffn_v2",
-        "k_df_dn_pre_v2",
-        "k_df_absorb_v3",
-        "k_df_emb_pre_v3",
-        "k_df_o_ffn_v3",
-        "k_df_dn_pre_v3",
-        "k_df_gemv_norm",
-        "k_df_kv_fused",
-        "k_df_pre_attn_fused",
-        "k_df_attn",
-        "k_df_ffn_up_mfma",
-        "k_df_norm",
-    ]
-    for name in needed:
+    for name in KERNELS:
         out = BDIR / f"{name}.bin"
         extra = ["-DFP8"] if name == "k_tok_embed" else []
+        if name.endswith("_split"):
+            extra.append("-DDF_SPLIT_INPUT")
+        source = name.replace("_split", "_v3")
         subprocess.run(
             [
                 "nasm",
@@ -72,13 +75,13 @@ def build_bins():
                 *NASM_INC,
                 "-f",
                 "bin",
-                str(KDIR / f"{name}.asm"),
+                str(KDIR / f"{source}.asm"),
                 "-o",
                 str(out),
             ],
             check=True,
         )
-    print(f"Built {len(needed)} verification binaries in {BDIR}")
+    print(f"Built {len(KERNELS)} verification binaries in {BDIR}")
 
 
 def f32_to_bf16_u16(x):
@@ -90,53 +93,48 @@ def f32_to_bf16_u16(x):
 def cos_and_rel(a, b):
     af, bf = a.astype(np.float64).ravel(), b.astype(np.float64).ravel()
     na, nb = np.linalg.norm(af), np.linalg.norm(bf)
-    cos = float(np.dot(af, bf) / (na * nb)) if (na > 0 and nb > 0) else 1.0
+    assert np.isfinite(na) and np.isfinite(nb) and na > 0 and nb > 0
+    cos = float(np.dot(af, bf) / (na * nb))
     mx = float(np.max(np.abs(af - bf)))
     rel = mx / (float(np.max(np.abs(bf))) + 1e-12)
     return cos, mx, rel
 
 
-def run_vram(job: Job, tag: str):
+def stage_job(job: Job, tag: str, mode: str) -> Path:
     JDIR.mkdir(parents=True, exist_ok=True)
     jp = JDIR / f"ver_{tag}.bin"
     op = JDIR / f"ver_{tag}.out"
-    job.write(jp)
-    subprocess.run([str(KTEST_BIN), str(jp), str(op), "vram"], check=True, env=os.environ.copy())
-    return Job.read(op)
+    if mode != "check":
+        job.write(jp)
+        op.unlink(missing_ok=True)
+        print(f"{tag}: {len(job.launches)} launches, {len(job.img) >> 20} MiB image", flush=True)
+    if mode == "run":
+        subprocess.run([str(KTEST_BIN), str(jp), str(op), "vram"], check=True)
+    if mode != "build" and op.stat().st_size != len(job.img):
+        raise ValueError(f"{tag}: expected {len(job.img)} bytes in {op}")
+    return op
 
 
-def run_verify():
-    raw_blob = BLOB_PATH.read_bytes()
-    offs = np.frombuffer(raw_blob, dtype=np.uint64, count=68, offset=64).copy()
+def run_verify(mode="run"):
+    with BLOB_PATH.open("rb") as weights:
+        header = weights.read(4096)
+        assert header[:8] == b"DF2G950\0"
+        offs = np.frombuffer(header, dtype="<u8", count=68, offset=64).copy()
+        weights.seek(0)
+        raw_blob = weights.read(int(offs[6]))
+        assert len(raw_blob) == int(offs[6])
     rng = np.random.default_rng(2026)
-
     job = Job()
-    knames = [
-        "k_quant_q8_1",
-        "k_tok_embed",
-        "k_df_repack_q8_mfma",
-        "k_df_absorb_v2",
-        "k_df_emb_pre_v2",
-        "k_df_attn_v2",
-        "k_df_o_ffn_v2",
-        "k_df_dn_pre_v2",
-        "k_df_absorb_v3",
-        "k_df_emb_pre_v3",
-        "k_df_o_ffn_v3",
-        "k_df_dn_pre_v3",
-        "k_df_gemv_norm",
-        "k_df_kv_fused",
-        "k_df_pre_attn_fused",
-        "k_df_attn",
-        "k_df_ffn_up_mfma",
-        "k_df_norm",
-    ]
-    K = {n: job.blob((BDIR / f"{n}.bin").read_bytes(), align=4096) for n in knames}
+    K = {n: job.blob((BDIR / f"{n}.bin").read_bytes(), align=4096) for n in KERNELS}
 
     b_w_raw = job.blob(raw_blob, align=4096)
     b_w_mfma = job.scratch(len(raw_blob), align=4096)
-    Wraw = lambda idx, add=0: b_w_raw + int(offs[idx]) + add
-    Wmfma = lambda idx: b_w_mfma + int(offs[idx])
+
+    def Wraw(idx, add=0):
+        return b_w_raw + int(offs[idx]) + add
+
+    def Wmfma(idx):
+        return b_w_mfma + int(offs[idx])
 
     repack_list = [(0, 2048, 10240, 0), (3, 256, 2048, 0), (4, 2560, 2048, 0)]
     for L in range(5):
@@ -159,7 +157,6 @@ def run_verify():
             queued=True,
         )
 
-    # Real FP32 TAPS + BF16 tok_embd table + varying anchor token IDs per step
     taps_f32_pool = [
         job.blob((rng.standard_normal((8, 10240)) * (0.7 + 0.04 * i)).astype(np.float32).tobytes()) for i in range(16)
     ]
@@ -184,6 +181,7 @@ def run_verify():
             "xinq": job.buf(24576),
             "qkv": job.buf(8 * 10240),
             "attq": job.buf(8 * 2560),
+            "attn_ws": job.buf(0x108000, align=4096),
             "mq": job.buf(8 * 7680),
             "hp": job.buf(8 * 1024),
             "scr": job.buf(384 * 1024, align=4096),
@@ -195,55 +193,8 @@ def run_verify():
         for p in range(256):
             tb = taps_f32_pool[p & 15]
             pos0 = p * 8
-            if mode == "v3":
-                job.launch(
-                    K["k_df_absorb_v3"],
-                    Kernarg()
-                    .ptr(s["kr"])
-                    .ptr(s["vr"])
-                    .ptr(Wmfma(0))
-                    .ptr(tb)
-                    .ptr(Wraw(1))
-                    .ptr(Wmfma(4))
-                    .ptr(Wraw(5))
-                    .ptr(s["thnq"])
-                    .ptr(s["kv"])
-                    .ptr(s["scr"])
-                    .ptr(s["ctr"] + 0x0000)
-                    .u32(pos0)
-                    .u32(8)
-                    .u64(0),
-                    256 * 512,
-                    512,
-                    lds=10240,
-                    queued=True,
-                )
-            elif mode == "v2":
-                job.launch(
-                    K["k_quant_q8_1"], Kernarg().ptr(s["tapsq"]).ptr(tb).u32(8 * 10240), 8 * 10240, 64, queued=True
-                )
-                job.launch(
-                    K["k_df_absorb_v2"],
-                    Kernarg()
-                    .ptr(s["kr"])
-                    .ptr(s["vr"])
-                    .ptr(Wmfma(0))
-                    .ptr(s["tapsq"])
-                    .ptr(Wraw(1))
-                    .ptr(Wmfma(4))
-                    .ptr(Wraw(5))
-                    .ptr(s["thnq"])
-                    .ptr(s["kv"])
-                    .ptr(s["scr"])
-                    .ptr(s["ctr"] + 0x0000)
-                    .u32(pos0)
-                    .u32(8)
-                    .u64(0),
-                    256 * 512,
-                    512,
-                    lds=10240,
-                    queued=True,
-                )
+            if mode != "ref":
+                launch_absorb(s, tb, pos0, 8, mode == "split")
             else:
                 job.launch(
                     K["k_quant_q8_1"], Kernarg().ptr(s["tapsq"]).ptr(tb).u32(8 * 10240), 8 * 10240, 64, queued=True
@@ -288,47 +239,62 @@ def run_verify():
                     queued=True,
                 )
 
-    def run_v3(nsteps=30):
+    def launch_absorb(state, taps, pos, count, split):
+        if split:
+            job.launch(
+                K["k_quant_q8_1"], Kernarg().ptr(state["tapsq"]).ptr(taps).u32(8 * 10240), 8 * 10240, 64, queued=True
+            )
+            taps = state["tapsq"]
+        job.launch(
+            K["k_df_absorb_split" if split else "k_df_absorb_v3"],
+            Kernarg()
+            .ptr(state["kr"])
+            .ptr(state["vr"])
+            .ptr(Wmfma(0))
+            .ptr(taps)
+            .ptr(Wraw(1))
+            .ptr(Wmfma(4))
+            .ptr(Wraw(5))
+            .ptr(state["thnq"])
+            .ptr(state["kv"])
+            .ptr(state["scr"])
+            .ptr(state["ctr"])
+            .u32(pos)
+            .u32(count)
+            .u64(0),
+            256 * 512,
+            512,
+            lds=10240,
+            queued=True,
+        )
+
+    def run_v3(nsteps=30, split=False):
         s = alloc_state()
-        prefill_256("v3", s)
-        pos = 2048  # full 2048 ring, decode wraps past 2048 on step 0!
+        prefill_256("split" if split else "v3", s)
+        pos = 2048
         for step in range(nsteps):
             n_acc = 1 + (step % 7)
-            tb = taps_f32_pool[step & 15]
             tid = tok_id_pool[step & 15]
-            job.launch(
-                K["k_df_absorb_v3"],
-                Kernarg()
-                .ptr(s["kr"])
-                .ptr(s["vr"])
-                .ptr(Wmfma(0))
-                .ptr(tb)
-                .ptr(Wraw(1))
-                .ptr(Wmfma(4))
-                .ptr(Wraw(5))
-                .ptr(s["thnq"])
-                .ptr(s["kv"])
-                .ptr(s["scr"])
-                .ptr(s["ctr"] + 0x0000)
-                .u32(pos)
-                .u32(n_acc)
-                .u64(0),
-                256 * 512,
-                512,
-                lds=10240,
-                queued=True,
-            )
+            launch_absorb(s, taps_f32_pool[step & 15], pos, n_acc, split)
             ring_end = pos + n_acc
             ring_begin = ring_end - 2048
+            if split:
+                job.launch(
+                    K["k_tok_embed"],
+                    Kernarg().ptr(s["emb"]).ptr(tid).ptr(tok_embd).u64(0).u64(0),
+                    2048,
+                    256,
+                    queued=True,
+                )
             job.launch(
-                K["k_df_emb_pre_v3"],
+                K["k_df_emb_pre_split" if split else "k_df_emb_pre_v3"],
                 Kernarg()
                 .ptr(s["qkv"])
                 .ptr(s["dyn"])
                 .ptr(s["H"])
                 .ptr(s["X"])
                 .ptr(s["XQ"])
-                .ptr(tid)
+                .ptr(s["emb"] if split else tid)
                 .ptr(mask_b)
                 .ptr(Wraw(8))
                 .ptr(Wmfma(10))
@@ -345,7 +311,7 @@ def run_verify():
             for L in range(5):
                 b = 8 + 12 * L
                 job.launch(
-                    K["k_df_attn"],
+                    K["k_df_attn_v3"],
                     Kernarg()
                     .ptr(s["attq"])
                     .ptr(s["qkv"])
@@ -354,10 +320,11 @@ def run_verify():
                     .ptr(Wraw(b + 4))
                     .ptr(Wraw(b + 5))
                     .u32(ring_begin & 0xFFFFFFFF)
-                    .u32(ring_end & 0xFFFFFFFF),
-                    128 * 512,
+                    .u32(ring_end & 0xFFFFFFFF)
+                    .ptr(s["attn_ws"]),
+                    256 * 512,
                     512,
-                    lds=17472,
+                    lds=48128,
                     queued=True,
                 )
                 job.launch(
@@ -411,159 +378,6 @@ def run_verify():
                 else:
                     job.launch(
                         K["k_df_dn_pre_v3"],
-                        Kernarg()
-                        .ptr(s["hp"])
-                        .ptr(s["dyn"])
-                        .ptr(s["H2"])
-                        .ptr(s["H"])
-                        .ptr(s["X"])
-                        .ptr(s["XQ"])
-                        .ptr(s["mq"])
-                        .ptr(Wmfma(b + 11))
-                        .ptr(Wraw(2))
-                        .ptr(Wraw(b + 8, 16384))
-                        .ptr(Wmfma(3))
-                        .u64(0)
-                        .u64(0)
-                        .ptr(s["scr"])
-                        .ptr(s["ctr"] + 0xC000)
-                        .u32(2)
-                        .u32(0),
-                        256 * 512,
-                        512,
-                        lds=10240,
-                        queued=True,
-                    )
-            pos = ring_end
-        return s
-
-    def run_v2(nsteps=30):
-        s = alloc_state()
-        prefill_256("v2", s)
-        pos = 2048
-        for step in range(nsteps):
-            n_acc = 1 + (step % 7)
-            tb = taps_f32_pool[step & 15]
-            tid = tok_id_pool[step & 15]
-            job.launch(K["k_quant_q8_1"], Kernarg().ptr(s["tapsq"]).ptr(tb).u32(8 * 10240), 8 * 10240, 64, queued=True)
-            job.launch(
-                K["k_df_absorb_v2"],
-                Kernarg()
-                .ptr(s["kr"])
-                .ptr(s["vr"])
-                .ptr(Wmfma(0))
-                .ptr(s["tapsq"])
-                .ptr(Wraw(1))
-                .ptr(Wmfma(4))
-                .ptr(Wraw(5))
-                .ptr(s["thnq"])
-                .ptr(s["kv"])
-                .ptr(s["scr"])
-                .ptr(s["ctr"] + 0x0000)
-                .u32(pos)
-                .u32(n_acc)
-                .u64(0),
-                256 * 512,
-                512,
-                lds=10240,
-                queued=True,
-            )
-            ring_end = pos + n_acc
-            ring_begin = ring_end - 2048
-            job.launch(
-                K["k_tok_embed"], Kernarg().ptr(s["emb"]).ptr(tid).ptr(tok_embd).u64(0).u64(0), 2048, 256, queued=True
-            )
-            job.launch(
-                K["k_df_emb_pre_v2"],
-                Kernarg()
-                .ptr(s["qkv"])
-                .ptr(s["dyn"])
-                .ptr(s["H"])
-                .ptr(s["X"])
-                .ptr(s["XQ"])
-                .ptr(s["emb"])
-                .ptr(mask_b)
-                .ptr(Wraw(8))
-                .ptr(Wmfma(10))
-                .ptr(Wraw(9))
-                .ptr(Wmfma(11))
-                .ptr(s["xinq"])
-                .ptr(s["ctr"] + 0x4000)
-                .u64(0),
-                256 * 512,
-                512,
-                lds=10240,
-                queued=True,
-            )
-            for L in range(5):
-                b = 8 + 12 * L
-                job.launch(
-                    K["k_df_attn"],
-                    Kernarg()
-                    .ptr(s["attq"])
-                    .ptr(s["qkv"])
-                    .ptr(s["kr"] + L * DF_RING)
-                    .ptr(s["vr"] + L * DF_RING)
-                    .ptr(Wraw(b + 4))
-                    .ptr(Wraw(b + 5))
-                    .u32(ring_begin & 0xFFFFFFFF)
-                    .u32(ring_end & 0xFFFFFFFF),
-                    128 * 512,
-                    512,
-                    lds=17472,
-                    queued=True,
-                )
-                job.launch(
-                    K["k_df_o_ffn_v2"],
-                    Kernarg()
-                    .ptr(s["mq"])
-                    .ptr(s["dyn"])
-                    .ptr(s["H"])
-                    .ptr(s["H2"])
-                    .ptr(s["attq"])
-                    .ptr(Wmfma(b + 6))
-                    .ptr(Wraw(b + 7))
-                    .ptr(Wraw(b + 1, 16384))
-                    .ptr(Wmfma(b + 9))
-                    .ptr(Wraw(b + 8))
-                    .ptr(Wmfma(b + 10))
-                    .ptr(s["scr"])
-                    .ptr(s["ctr"] + 0x8000)
-                    .u64(0),
-                    256 * 512,
-                    512,
-                    lds=16384,
-                    queued=True,
-                )
-                if L < 4:
-                    job.launch(
-                        K["k_df_dn_pre_v2"],
-                        Kernarg()
-                        .ptr(s["qkv"])
-                        .ptr(s["dyn"])
-                        .ptr(s["H2"])
-                        .ptr(s["H"])
-                        .ptr(s["X"])
-                        .ptr(s["XQ"])
-                        .ptr(s["mq"])
-                        .ptr(Wmfma(b + 11))
-                        .ptr(Wraw(b + 12))
-                        .ptr(Wraw(b + 8, 16384))
-                        .ptr(Wmfma(b + 14))
-                        .ptr(Wraw(b + 13))
-                        .ptr(Wmfma(b + 15))
-                        .ptr(s["scr"])
-                        .ptr(s["ctr"] + 0xC000)
-                        .u32(1)
-                        .u32(0),
-                        256 * 512,
-                        512,
-                        lds=10240,
-                        queued=True,
-                    )
-                else:
-                    job.launch(
-                        K["k_df_dn_pre_v2"],
                         Kernarg()
                         .ptr(s["hp"])
                         .ptr(s["dyn"])
@@ -762,16 +576,31 @@ def run_verify():
                     lds=18432,
                     queued=True,
                 )
-            # Final hp = W_hp @ XQ (256 x 2048 via k_df_dn_pre_v2? No, compute exact host FP32 from W_hp Q8_0!)
             pos = ring_end
         return s
 
-    # Job 1: Run A vs Run B (v3 determinism, 2 x 766 = 1,532 dispatches) + v3 vs v2 (1,082 dispatches) = 2,647 launches!
+    # Job 1: Run A vs Run B (v3 determinism, 2 x 766 = 1,532 dispatches) + split input (1,082 dispatches) = 2,647 launches!
     sA = run_v3(30)
     sB = run_v3(30)
-    sV2 = run_v2(30)
+    split_state = run_v3(30, split=True)
 
-    out = run_vram(job, "v3_det_v2")
+    candidate = stage_job(job, "v3_det_split", mode)
+
+    job = Job()
+    K = {n: job.blob((BDIR / f"{n}.bin").read_bytes(), align=4096) for n in KERNELS}
+    b_w_raw = job.blob(raw_blob, align=4096)
+    rng2 = np.random.default_rng(2026)
+    taps_f32_pool = [
+        job.blob((rng2.standard_normal((8, 10240)) * (0.7 + 0.04 * i)).astype(np.float32).tobytes()) for i in range(16)
+    ]
+    tok_embd = job.blob(f32_to_bf16_u16(rng2.standard_normal((64, 2048)) * 0.03).tobytes(), align=4096)
+    tok_id_pool = [job.buf(np.array([(i * 3 + 5) & 63], dtype=np.uint32).tobytes()) for i in range(16)]
+    mask_b = job.buf((rng2.standard_normal(2048) * 0.03).astype(np.float32).tobytes())
+    sRef = run_v14_ref(30)
+    reference = stage_job(job, "v3_v14ref", mode)
+    if mode == "build":
+        return
+    out = Job.read(candidate)
 
     print("=== 1. 256-PREFILL + 30-STEP FULL 5-LAYER v3 DETERMINISM (Run A vs Run B, 1,532 dispatches!) ===")
     ok = True
@@ -799,7 +628,8 @@ def run_verify():
         print(f"  [{nm:4s}] A vs B bit_diffs = {nd}")
 
     # Check bar_ctr values on Run A & Run B
-    for label, s in [("Run A", sA), ("Run B", sB)]:
+    for label, s in [("Run A", sA), ("Run B", sB), ("Split", split_state)]:
+        assert not Job.view(out, s["attn_ws"], np.uint32, 1024).any(), f"{label}: split counter not reset"
         c_ab = Job.view(out, s["ctr"] + 0x0000, np.uint32, 4096)
         c_ep = Job.view(out, s["ctr"] + 0x4000, np.uint32, 4096)
         c_of = Job.view(out, s["ctr"] + 0x8000, np.uint32, 4096)
@@ -831,34 +661,22 @@ def run_verify():
             ok = False
             print(f"  ERROR: bar_ctr mismatch on {label}!")
 
-    print("\n=== 2. 256-PREFILL + 30-STEP FULL 5-LAYER v3 vs v2(+quant+embed) ===")
+    print("\n=== 2. 256-PREFILL + 30-STEP FULL 5-LAYER v3 vs split (+quant+embed) ===")
     for nm, dt, cnt in tensors:
         a = Job.view(out, sA[nm], dt, cnt)
-        v2 = Job.view(out, sV2[nm], dt, cnt)
-        nd = int((a != v2).sum())
+        other = Job.view(out, split_state[nm], dt, cnt)
+        nd = int((a != other).sum())
         if nd != 0:
             ok = False
-        print(f"  [{nm:4s}] v3 vs v2 bit_diffs = {nd}")
+        print(f"  [{nm:4s}] v3 vs split bit_diffs = {nd}")
 
-    # Save v3 final outputs from Job 1, then run Job 2 for v14 REF (1,638 launches <= 4096)!
     v3_saved = {
         nm: Job.view(out, sA[nm], np.float32, cnt).copy()
         for nm, cnt in [("kv", 8 * 2560), ("H2", 8 * 2048), ("H", 8 * 2048), ("X", 8 * 2048), ("hp", 8 * 256)]
     }
 
-    job = Job()
-    K = {n: job.blob((BDIR / f"{n}.bin").read_bytes(), align=4096) for n in knames}
-    b_w_raw = job.blob(raw_blob, align=4096)
-    Wraw = lambda idx, add=0: b_w_raw + int(offs[idx]) + add
-    rng2 = np.random.default_rng(2026)
-    taps_f32_pool = [
-        job.blob((rng2.standard_normal((8, 10240)) * (0.7 + 0.04 * i)).astype(np.float32).tobytes()) for i in range(16)
-    ]
-    tok_embd = job.blob(f32_to_bf16_u16(rng2.standard_normal((64, 2048)) * 0.03).tobytes(), align=4096)
-    tok_id_pool = [job.buf(np.array([(i * 3 + 5) & 63], dtype=np.uint32).tobytes()) for i in range(16)]
-    mask_b = job.buf((rng2.standard_normal(2048) * 0.03).astype(np.float32).tobytes())
-    sRef = run_v14_ref(30)
-    out2 = run_vram(job, "v3_v14ref")
+    del out
+    out2 = Job.read(reference)
 
     print("\n=== 3. 256-PREFILL + 30-STEP FULL 5-LAYER v3 vs v14 REF (Lr=2048 wrap!) ===")
     for nm, cnt in [("kv", 8 * 2560), ("H2", 8 * 2048), ("H", 8 * 2048), ("X", 8 * 2048)]:
@@ -888,17 +706,27 @@ def run_verify():
         print("\nVERIFICATION FAILED!")
         sys.exit(1)
     print(
-        "\nALL 256-PREFILL + 30-STEP REAL-WEIGHTS VERIFICATION CHECKS: 100% PASS (0 BIT DIFFS vs Run B AND 0 BIT DIFFS vs v2!)"
+        "\nALL 256-PREFILL + 30-STEP REAL-WEIGHTS VERIFICATION CHECKS: 100% PASS (0 BIT DIFFS vs Run B AND 0 BIT DIFFS vs split!)"
     )
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--build-only", action="store_true")
-    ap.add_argument("--no-build", action="store_true")
+    ap.add_argument(
+        "mode",
+        choices=("run", "build", "check"),
+        nargs="?",
+        default="run",
+        help="run locally (default), build two ktest jobs, or check both existing outputs",
+    )
+    build_mode = ap.add_mutually_exclusive_group()
+    build_mode.add_argument("--build-only", action="store_true", help="only assemble kernel binaries")
+    build_mode.add_argument("--no-build", action="store_true", help="reuse assembled binaries")
     args = ap.parse_args()
-    if not args.no_build:
+    if args.build_only and args.mode != "run":
+        ap.error("--build-only assembles kernels without generating jobs; do not combine it with build or check")
+    if not args.no_build and args.mode != "check":
         build_bins()
         if args.build_only:
             sys.exit(0)
-    run_verify()
+    run_verify(args.mode)

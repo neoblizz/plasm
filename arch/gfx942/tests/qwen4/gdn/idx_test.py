@@ -1,11 +1,13 @@
 """QSA indexer kernels (FP8 + Q4_MAX_SEQ 8192 builds).
 
-    python3 -I idx_test.py build k2|k3|k4       (dev container, after make FP8=1 MAX_SEQ=8192)
+    python3 -I idx_test.py build k2|k3|k4|k2-b8|k3-b8  (after make FP8=1 MAX_SEQ=8192; -b8 needs MTP_K=7)
     ktest_remote.sh jobs/idx_<x>                 (host)
-    python3 -I idx_test.py check k2|k3|k4
+    python3 -I idx_test.py check k2|k3|k4|k2-b8|k3-b8
     python3 -I idx_test.py build time; KTEST_VRAM=1 PLASM_PROF=1 ktest_remote.sh jobs/idx_time;
     python3 -I idx_test.py prof time
 
+k2-b8: replay all 16 split-half dispatches with norm weights 128. Both signed saturation
+    limits must occur and agree exactly for both queries and compressed keys.
 k4: k_gqa_gate_fast_idx.bin: masked attention vs float64 (abs 2e-5 + rel 1e-4); dense (mask pointer 0,
     V = 0 headers, or every bit set) bit-identical to k_gqa_gate_fast_long.bin.
 k3: k_idx_select.bin: scores vs float64 numpy (abs err <= 2e-5 * sum_h |q_h| . |k_j|: the fp8 MFMA
@@ -13,7 +15,7 @@ k3: k_idx_select.bin: scores vs float64 numpy (abs err <= 2e-5 * sum_h |q_h| . |
     also counted against the numpy scores; dense tokens (V <= 512) get mask.V = 0; counters back to 0.
 k2: k_qk_norm_rope_idx.bin (index q heads + raw-key ring + compressed keys) against a numpy
     model of vLLM's fused prepare (bf16 after the projection, the norm, cos / sin and each RoPE
-    op; e4m3fn RNE). Ring: exact. fp8 codes: report the mismatch rate; a mismatch must be one
+    op; e4m3fnuz RNE). Ring: exact. fp8 codes: report the mismatch rate; a mismatch must be one
     code step (a bf16 / f32 rounding boundary). WGs 0..17 must give the bits of k_qk_norm_rope.bin.
 """
 
@@ -24,10 +26,10 @@ from pathlib import Path
 
 import numpy as np
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[1] / "ktest"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ktest"))
 from ktest import Job, Kernarg
 
+HERE = Path(__file__).resolve().parent
 KB = HERE.parents[2] / "engines" / "qwen4" / "build"
 F32 = np.float32
 INV_FREQ = np.array(
@@ -85,23 +87,24 @@ def bf16bits(a):
 def fp8_dec(c):
     c = np.asarray(c, np.uint8).astype(np.int64)
     e, m = (c >> 3) & 15, c & 7
-    v = np.where(e == 0, m * 2.0**-9, (1 + m / 8.0) * 2.0 ** (e - 7))
-    v = np.where((c & 0x7F) == 0x7F, np.nan, v)
+    v = np.where(e == 0, m * 2.0**-10, (1 + m / 8.0) * 2.0 ** (e - 8))
+    v = np.where(c == 0x80, np.nan, v)
     return np.where(c & 0x80, -v, v)
 
 
-_POS = fp8_dec(np.arange(127))  # 0x00 .. 0x7E, increasing
+_POS = fp8_dec(np.arange(128))  # 0x00 .. 0x7F, increasing
 
 
 def fp8_enc(x):
     x = np.asarray(x, np.float64)
-    a = np.abs(x)
-    assert np.all(a < 448), "fp8 overflow in the test data"
-    i = np.clip(np.searchsorted(_POS, a), 1, 126)
+    if not np.all(np.isfinite(x)):
+        raise ValueError("nonfinite FP8 source")
+    a = np.minimum(np.abs(x), 240)
+    i = np.clip(np.searchsorted(_POS, a), 1, 127)
     lo, hi = _POS[i - 1], _POS[i]
     up = (a - lo > hi - a) | ((a - lo == hi - a) & ((i - 1) & 1 == 1))
     c = np.where(up, i, i - 1).astype(np.uint8)
-    return c | np.where(np.signbit(x), 0x80, 0).astype(np.uint8)
+    return c | np.where(np.signbit(x) & (c != 0), 0x80, 0).astype(np.uint8)
 
 
 def norm_rope(x, w, pos):
@@ -134,19 +137,30 @@ def k2_scenarios(rng):
     return sc
 
 
-def build_k2():
+def split_halves(array, stride):
+    if not stride:
+        return array
+    first = array[:4].tobytes()
+    assert len(first) <= stride
+    return first.ljust(stride, b"\x00") + array[4:].tobytes()
+
+
+def build_k2(b8=False):
     rng = np.random.default_rng(2051)
     j = Job()
-    kidx = j.blob((KB / "k_qk_norm_rope_idx.bin").read_bytes())
+    stride = 0x24000 if b8 else 0
+    batch = 8 if b8 else 4
+    kidx = j.blob((KB / ("k_qk_norm_rope_idx_b8.bin" if b8 else "k_qk_norm_rope_idx.bin")).read_bytes())
     kdef = j.blob((KB / "k_qk_norm_rope.bin").read_bytes())
     # main path (WGs 0..17) buffers, shared by all launches
-    qf = rng.normal(0, 1, (4, 16, 512)).astype(F32)
-    kin = rng.normal(0, 1, (4, 2, 256)).astype(F32)
-    vin = rng.normal(0, 1, (4, 2, 256)).astype(F32)
+    qf = rng.normal(0, 1, (batch, 16, 512)).astype(F32)
+    kin = rng.normal(0, 1, (batch, 2, 256)).astype(F32)
+    vin = rng.normal(0, 1, (batch, 2, 256)).astype(F32)
     mqn = (1 + 0.1 * rng.normal(0, 1, 256)).astype(F32)
     mkn = (1 + 0.1 * rng.normal(0, 1, 256)).astype(F32)
-    b_qf, b_kin, b_vin, b_qn, b_kn = (j.buf(x) for x in (qf, kin, vin, mqn, mkn))
-    main_out = [j.buf(4 * 16384), j.buf(4 * 16384), j.buf(8200 * 1024), j.buf(8200 * 1024)]
+    b_qf, b_kin, b_vin = (j.buf(split_halves(array, stride)) for array in (qf, kin, vin))
+    b_qn, b_kn = j.buf(mqn), j.buf(mkn)
+    main_out = [j.buf(stride + 4 * 16384), j.buf(stride + 4 * 16384), j.buf(8200 * 1024), j.buf(8200 * 1024)]
 
     def ka_main(o, pos):
         return (
@@ -165,12 +179,22 @@ def build_k2():
         )
 
     meta, ref = [], []
-    for p0, seq in k2_scenarios(rng):
+    if b8:
+        scenarios = [(start, [(start, 8), (start + 3, 8)]) for start in (0, 1, 2, 3, 2047, 2048, 4095, 8181)]
+    else:
+        scenarios = k2_scenarios(rng)
+    initial_state = rng.bit_generator.state
+    for index, (p0, seq) in enumerate(scenarios * (2 if b8 else 1)):
+        if index == len(scenarios):
+            rng.bit_generator.state = initial_state
         iqn = (1 + 0.2 * rng.normal(0, 1, 128)).astype(F32)
         ikn = (1 + 0.2 * rng.normal(0, 1, 128)).astype(F32)
+        if index >= len(scenarios):
+            iqn.fill(128)
+            ikn.fill(128)
         b_iqn, b_ikn = j.buf(iqn), j.buf(ikn)
         raw = {}  # pos -> bf16 raw key (f32 values)
-        lay = np.full(LAYER_BYTES, 0x7F, np.uint8)
+        lay = np.full(LAYER_BYTES, 0x80, np.uint8)
         for x in range(max(0, p0 - 16), p0):  # ring of the earlier dispatches
             raw[x] = bf16r(rng.normal(0, 2, 128).astype(F32))
             lay[RING + (x & 15) * 256 : RING + (x & 15) * 256 + 256] = bf16bits(raw[x]).view(np.uint8)
@@ -179,9 +203,9 @@ def build_k2():
         for base, B in seq:
             qk = (rng.normal(0, 1, (B, 640)) * rng.choice([0.5, 3.0], (B, 1))).astype(F32)
             qk[:, 512:] *= F32(2.0)
-            b_qk = j.buf(qk)
-            b_qo = j.buf(np.concatenate([np.zeros(0x800, np.uint8), INV_FREQ.view(np.uint8)]))
-            ka = ka_main(main_out, base).ptr(b_qk).ptr(b_iqn).ptr(b_ikn).ptr(b_qo).ptr(b_lay).u64(0)
+            b_qk = j.buf(split_halves(qk, stride))
+            b_qo = j.buf(bytes(0x800) + INV_FREQ.tobytes() + bytes(stride))
+            ka = ka_main(main_out, base).ptr(b_qk).ptr(b_iqn).ptr(b_ikn).ptr(b_qo).ptr(b_lay).u64(stride)
             j.launch(kidx, ka, grid_x=(23 if B == 1 else B * 32) * 256, block_x=256, lds=1024)
             x = bf16r(qk)
             qref = np.stack([norm_rope(x[t, :512].reshape(4, 128), iqn, base + t) for t in range(B)])
@@ -193,11 +217,14 @@ def build_k2():
                     g = [raw[p - 3 + i] for i in range(4)]
                     pooled = bf16r((((g[0] + g[1]).astype(F32) + (g[2] + g[3]).astype(F32)).astype(F32)) * F32(0.25))
                     kc_ref[p >> 2] = norm_rope(pooled, ikn, p - 3)
-            meta.append({"kind": "q", "off": b_qo, "B": B})
-            ref.append(qref)
+            for half, values in enumerate(np.split(qref, 2 if b8 else 1)):
+                meta.append({"kind": "q", "off": b_qo + half * stride, "B": len(values)})
+                ref.append(values)
         ring = {x & 15: bf16bits(raw[x]) for x in sorted(raw)}  # last writer of each slot
         meta.append({"kind": "layer", "off": b_lay})
         ref.append((kc_ref, ring))
+    if b8:
+        return j, meta, ref
     # WGs 0..17 bits: IDX bin == default bin (B = 4 and B = 1)
     for B, pos in ((4, 100), (1, 8191)):
         o2 = [j.buf(4 * 16384), j.buf(4 * 16384), j.buf(8200 * 1024), j.buf(8200 * 1024)]
@@ -215,18 +242,36 @@ def build_k2():
     return j, meta, ref
 
 
-def check_k2(out, meta, ref):
+def check_k2_b8(out, meta, ref):
+    midpoint = len(meta) // 2
+    normal = check_k2(out, meta[:midpoint], ref[:midpoint])
+    overflow = check_k2(out, meta[midpoint:], ref[midpoint:], overflow=True)
+    return normal and overflow
+
+
+def check_k2(out, meta, ref, overflow=False):
     ok = True
     nq = mq = nk = mk = big = 0
     nscen = 0
+    limits = {stream: [0, 0] for stream in ("Q", "K")}
+    invalid = {stream: 0 for stream in limits}
+
+    def check_limits(stream, actual, expected):
+        invalid[stream] += int(np.count_nonzero(actual == 0x80))
+        for sign, code in enumerate((0x7F, 0xFF)):
+            limits[stream][sign] += int(np.count_nonzero(expected == code))
+        mask = (expected & 0x7F) == 0x7F
+        return np.array_equal(actual[mask], expected[mask])
+
     for m, r in zip(meta, ref):
         if m["kind"] == "q":
             got = Job.view(out, m["off"], np.uint8, m["B"] * 512).reshape(r.shape)
+            ok &= check_limits("Q", got, r)
             d = got != r
             nq += r.size
             mq += int(d.sum())
             big += int(
-                np.sum(np.abs(fp8_dec(got[d]) - fp8_dec(r[d])) > 1.01 * np.abs(fp8_dec(r[d])) * 2.0**-3 + 2.0**-9)
+                np.sum(np.abs(fp8_dec(got[d]) - fp8_dec(r[d])) > 1.01 * np.abs(fp8_dec(r[d])) * 2.0**-3 + 2.0**-10)
             )
         elif m["kind"] == "layer":
             nscen += 1
@@ -235,16 +280,17 @@ def check_k2(out, meta, ref):
             kc = lay[:RING].reshape(2048, 128)
             for jj in range(2048):
                 if jj in kc_ref:
+                    ok &= check_limits("K", kc[jj], kc_ref[jj])
                     d = kc[jj] != kc_ref[jj]
                     nk += 128
                     mk += int(d.sum())
                     big += int(
                         np.sum(
                             np.abs(fp8_dec(kc[jj][d]) - fp8_dec(kc_ref[jj][d]))
-                            > 1.01 * np.abs(fp8_dec(kc_ref[jj][d])) * 2.0**-3 + 2.0**-9
+                            > 1.01 * np.abs(fp8_dec(kc_ref[jj][d])) * 2.0**-3 + 2.0**-10
                         )
                     )
-                elif not np.all(kc[jj] == 0x7F):
+                elif not np.all(kc[jj] == 0x80):
                     print(f"  KC row {jj} written but not closed: FAIL")
                     ok = False
             rg = lay[RING : RING + 4096].view(np.uint16).reshape(16, 128)
@@ -268,6 +314,10 @@ def check_k2(out, meta, ref):
         f"  {nscen} sequences; index q: {mq} / {nq} fp8 codes differ ({mq / nq:.2e}); "
         f"compressed keys: {mk} / {nk} ({mk / max(nk, 1):.2e}); more than one code step: {big}"
     )
+    print(f"  FNUZ +240/-240 expected: {limits}; active NaNs: {invalid}")
+    ok &= not any(invalid.values())
+    if overflow:
+        ok &= all(all(counts) for counts in limits.values())
     ok &= big == 0 and mq <= nq * 2e-3 and mk <= max(nk, 1) * 2e-3
     return ok
 
@@ -281,10 +331,11 @@ def select_ref(sc, V):
     return m
 
 
-def build_k3():
+def build_k3(b8=False):
     rng = np.random.default_rng(513)
     j = Job()
-    k = j.blob((KB / "k_idx_select.bin").read_bytes())
+    stride = 0x9000 if b8 else 0
+    k = j.blob((KB / ("k_idx_select_b8.bin" if b8 else "k_idx_select.bin")).read_bytes())
     meta, ref = [], []
     cases = [
         (2047, 4, "rand"),
@@ -297,6 +348,8 @@ def build_k3():
         (6143, 4, "rand"),
         (2560, 4, "neg"),
     ]
+    if b8:
+        cases = [(min(base, 8184), 8, kind) for base, _, kind in cases]
     for base, B, kind in cases:
         q = fp8_enc(rng.normal(0, 1, (B, 4, 128)))
         kc = fp8_enc(rng.normal(0, 1, (2048, 128)))
@@ -307,19 +360,23 @@ def build_k3():
         if kind == "zero":
             kc[:] = 0
         Vmax = (base + B) >> 2
-        kc[Vmax:] = 0x7F  # NaN rows: blocks >= V must not count
-        bq, bk = j.buf(q), j.buf(kc)
-        ws = j.buf(0x8000 + 64)
-        mk = j.buf(np.full(B * 4096, 0xEE, np.uint8))
-        ka = Kernarg().ptr(bq).ptr(bk).ptr(ws).ptr(mk).u32(base)
-        j.launch(k, ka, grid_x=B * 32 * 256, block_x=256, lds=4352)
+        kc[Vmax:] = 0x80  # NaN rows: blocks >= V must not count
+        bq, bk = j.buf(split_halves(q, stride)), j.buf(kc)
+        ws = j.buf(stride + 0x8000 + 64)
+        mk = j.buf(np.full(stride + min(B, 4) * 4096, 0xEE, np.uint8))
+        ka = Kernarg().ptr(bq).ptr(bk).ptr(ws).ptr(mk).u32(base).u32(stride)
+        j.launch(k, ka, grid_x=B * 32 * 256, block_x=512 if b8 else 256, lds=4352)
         sc = np.zeros((2, B, 2048))
         kd, qd = fp8_dec(kc[:Vmax]), fp8_dec(q)
         for t in range(B):
             sc[0, t, :Vmax] = np.maximum(kd @ qd[t].T, 0).sum(1)
             sc[1, t, :Vmax] = (np.abs(kd) @ np.abs(qd[t]).T).sum(1)  # magnitude for the tolerance
-        meta.append({"B": B, "base": base, "kind": kind, "ws": ws, "mask": mk})
-        ref.append(sc)
+        for half, scores in enumerate(np.split(sc, 2 if b8 else 1, axis=1)):
+            dist = half * stride
+            meta.append(
+                {"B": scores.shape[1], "base": base + 4 * half, "kind": kind, "ws": ws + dist, "mask": mk + dist}
+            )
+            ref.append(scores)
     return j, meta, ref
 
 
@@ -568,6 +625,8 @@ def main():
     fns = {
         "k2": (build_k2, check_k2),
         "k3": (build_k3, check_k3),
+        "k2-b8": (lambda: build_k2(True), check_k2_b8),
+        "k3-b8": (lambda: build_k3(True), check_k3),
         "k4": (build_k4, check_k4),
         "time": (build_time, None),
     }
@@ -583,4 +642,5 @@ def main():
         sys.exit(0 if ok else 1)
 
 
-main()
+if __name__ == "__main__":
+    main()

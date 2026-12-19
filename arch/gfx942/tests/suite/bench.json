@@ -1,0 +1,6 @@
+{
+  "bench-dispatch": {"script":"dispatch_test.py", "profile":true, "jobs":{"jobs/dispatch/job.bin":"jobs/dispatch/out.bin"}},
+  "bench-stream": {"script":"../../bench/stream.py", "profile":true, "build":"build jobs/stream", "check":"check jobs/stream", "jobs":{"jobs/stream/job.bin":"jobs/stream/out.bin"}},
+  "bench-gridbar": {"script":"../../bench/gridbar.py", "profile":true, "build":"build jobs/gridbar", "check":"check jobs/gridbar", "jobs":{"jobs/gridbar/job.bin":"jobs/gridbar/out.bin"}},
+  "bench-kapatch": {"script":"../../bench/kapatch.py", "profile":true, "build":"build jobs/kapatch", "check":"check jobs/kapatch", "jobs":{"jobs/kapatch/job.bin":"jobs/kapatch/out.bin"}}
+}
