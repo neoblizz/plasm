@@ -1,0 +1,22 @@
+bits 64
+%include "cdna3_gfx942.inc"
+CDNA4_KERNEL_DESC 256, 16, 0, 16, 16, 0x80
+times (256 - 64) db 0
+    C4_S_LOAD_DWORDX4     4, 0, 0
+    C4_S_LSHL_B32         12, 2, R_IMM(8)
+    C4_V_ADD_U32          1, 12, 0
+    C4_V_LSHLREV_B32      2, R_IMM(3), 1
+    C4_V_LSHLREV_B32      3, R_IMM(4), 1
+    C4_S_WAITCNT_LGKMCNT  0
+    C4_GLOBAL_LOAD_DWORDX2 4, 2, 6, 0, 0
+    C4_S_MOV_B32_LIT      8, 0xBF818000
+    C4_S_WAITCNT_VMCNT    0
+    C4_V_MOV_B32          6, R_VSRC(4)
+    C4_V_MOV_B32          7, R_VSRC(5)
+    C4_CVT_PK_BF16_F32_X  4, R_VSRC(4), R_VSRC(5), 12, 13
+    C4_CVT_PK_BF16_F32_X  5, R_VSRC(6), R_VSRC(5), 12, 13
+    C4_CVT_PK_BF16_F32_X  6, R_VSRC(6), R_VSRC(6), 12, 13
+    C4_CVT_PK_BF16_F32_X  7, 8, R_VSRC(7), 12, 13
+    C4_GLOBAL_STORE_DWORDX4 3, 4, 4, 0, 0
+    C4_S_WAITCNT_VMCNT    0
+    C4_S_ENDPGM

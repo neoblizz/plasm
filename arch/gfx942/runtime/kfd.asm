@@ -1,11 +1,11 @@
 ; ============================================================================
-; arch/gfx942/runtime/kfd.asm - Pure x86-64 NASM zero-libc /dev/kfd driver (gfx950)
+; arch/gfx942/runtime/kfd.asm - Pure x86-64 NASM zero-libc /dev/kfd driver (gfx942)
 ;
 ; Zero ROCm, zero libhsa, zero libc. Talks to /dev/kfd and /dev/dri/renderD<N>
 ; with raw Linux syscalls and dispatches HSA AQL packets on AMD Instinct
-; MI350X / MI355X (gfx950, CDNA4, wave64).
+; MI300X / MI300A / MI325X (gfx942, CDNA3, wave64).
 ;
-; Why AQL and not the gfx1201 direct-PM4 queue: MI355X has 8 XCCs in SPX
+; Why AQL and not the gfx1201 direct-PM4 queue: MI300X has 8 XCCs in SPX
 ; mode. KFD gives each XCC its own copy of the queue; the CP firmware of the
 ; 8 XCCs splits an AQL dispatch across the XCCs and signals the completion
 ; once. A raw PM4 ring is run by every XCC, so its RELEASE_MEM fence does not
@@ -19,22 +19,23 @@
 ;       barrier: 0 = NOBAR (may overlap the previous packet, agent scope)
 ;                1 = BAR   (waits for the previous packet, agent scope)
 ;                2 = SYS   (waits for the previous packet, system scope)
+;       lds_bytes is the total AQL group_segment_size. Oversize is fatal:
+;       enqueue is void and staged engines can wait for GPU output before sync.
 ;   kfd_kick() -> void      (publish wptr, ring the doorbell, no wait)
 ;   kfd_sync() -> rax (0 ok, -1 on 15 s timeout)
 ;   kfd_dispatch(rdi, rsi, edx, ecx, r8d) -> rax   (enqueue SYS + sync)
 ;   kfd_fini() -> void
 ;   kfd_print_str(rdi = zstr), kfd_print_hex64(rdi = val)
 ;
-; Node selection: the first KFD node with gfx_target_version 90500 whose
-; /dev/dri/renderD<drm_render_minor> opens (a container sees one GPU).
+; Node selection: the first readable KFD node with gfx_target_version 90402
+; whose /dev/dri/renderD<drm_render_minor> opens. Under Slurm other GPUs
+; can return EPERM on the topology read itself, not just on render open.
 ; PLASM_KFD_NODE=<N> selects one node; PLASM_RENDER_NODE=<path> overrides
 ; the render node path.
 ;
-; CWSR sizes: KFD (kfd_queue.c, amdgpu 6.14) rejects a queue whose
-; ctl_stack_size / ctx_save_restore_area_size differ from the node values,
-; and a CWSR BO whose size is not ALIGN((cwsr + debug) * NUM_XCC, 4 KiB).
-; The node properties do not list these values, so kfd_init computes them
-; with the KFD formula for gfx 90500 (see kfd_cwsr_sizes).
+; CWSR sizes: use KFD's per-XCC cwsr_size and ctl_stack_size when exposed
+; by topology, otherwise reproduce kfd_queue_ctx_save_restore_size for
+; gfx9.4.2. The BO also includes a debug area for each XCC.
 ; ============================================================================
 
 bits 64
@@ -42,14 +43,12 @@ default rel
 
 %include "kfd_consts.inc"
 
-%define KFD_RING_SIZE       0x10000000          ; 256 MiB = 4M AQL packets: an engine run never
-                                                ; wraps (gfx950 CP: an idle queue near the
-                                                ; ring end can hang on slot 0 at the wrap)
+%define KFD_RING_SIZE       0x10000000          ; 256 MiB = 4M AQL packets to avoid ring wrap
 %define KFD_RING_PKTS       (KFD_RING_SIZE / 64)
 %define KFD_RING_MASK       (KFD_RING_PKTS - 1)
 %define KFD_EOP_SIZE        4096
 %define KFD_DOORBELL_SLICE  8192                ; doorbell_size 8 * 1024 queues
-%define KFD_GFX950          90500
+%define KFD_GFX942          90402
 
 ; amd_queue_t (ROCr amd_hsa_queue.h). The GFX9 CP finds the queue struct from
 ; the read pointer (minus read_dispatch_id_field_base_byte_offset) and reads
@@ -90,8 +89,8 @@ k_env_kfd_node:     db 'PLASM_KFD_NODE=',0
 k_env_render_node:  db 'PLASM_RENDER_NODE=',0
 k_env_prof:         db 'PLASM_PROF=',0
 p_prof_out:         db 'plasm_prof.bin',0
-m_no_hdp:           db 'KFD-GFX950: no HDP flush page (kernargs stay in GTT)',10,0
-m_prof:             db 'KFD-GFX950 profiling on: plasm_prof.bin',10,0
+m_no_hdp:           db 'KFD-GFX942: no HDP flush page (kernargs stay in GTT)',10,0
+m_prof:             db 'KFD-GFX942 profiling on: plasm_prof.bin',10,0
 k_prop_gfx_ver:     db 'gfx_target_version ',0
 k_prop_drm_minor:   db 'drm_render_minor ',0
 k_prop_simd:        db 'simd_count ',0
@@ -99,11 +98,13 @@ k_prop_simd_cu:     db 'simd_per_cu ',0
 k_prop_num_xcc:     db 'num_xcc ',0
 k_prop_arrays:      db 'array_count ',0
 k_prop_arr_eng:     db 'simd_arrays_per_engine ',0
-k_prop_lds_kb:      db 'lds_size_in_kb ',0
-m_q_fail:           db 'KFD-GFX950 CREATE_QUEUE failed: cwsr/ctl/bo = 0x',0
+k_prop_ctl:         db 'ctl_stack_size ',0
+k_prop_cwsr:        db 'cwsr_size ',0
+m_q_fail:           db 'KFD-GFX942 CREATE_QUEUE failed: cwsr/ctl/bo = 0x',0
 m_sep:              db ' 0x',0
 m_nl:               db 10,0
-m_timeout:          db 'KFD-GFX950 sync timeout: rptr/wptr/signal/doorbell = 0x',0
+m_timeout:          db 'KFD-GFX942 sync timeout: rptr/wptr/signal/doorbell = 0x',0
+m_lds:              db 'KFD-GFX942: group_segment_size exceeds 65536 bytes: 0x',0
 
 section .bss
 align 16
@@ -464,21 +465,19 @@ kfd_alloc_at:
 
 ; ----------------------------------------------------------------------------
 ; kfd_cwsr_sizes() -> rax (0 ok, -1 bad properties)
-; Reads props_buf (properties of the selected node) and computes the KFD
-; values for gfx 90500 (kfd_queue_ctx_save_restore_size, amdgpu 6.14):
+; Read props_buf for the selected node. KFD fallback for gfx9.4.2:
 ;   cu_num    = simd_count / simd_per_cu / num_xcc
 ;   wave_num  = min(cu_num * 40, array_count / simd_arrays_per_engine * 512)
-;   wg_data   = ALIGN(cu_num * (VGPR 0x80000 + SGPR 0x4000 + LDS (lds_kb << 10)
-;                               + HWREG 0x1000), 4 KiB)
+;   wg_data   = cu_num * (VGPR 0x80000 + SGPR 0x4000 + LDS 0x10000 + HWREG 0x1000)
 ;   ctl_stack = ALIGN(40 + wave_num * 8 + 8, 4 KiB)
 ;   cwsr      = ctl_stack + wg_data
 ;   debug     = ALIGN(wave_num * 32, 64)
 ;   BO size   = ALIGN((cwsr + debug) * num_xcc, 4 KiB)
-; MI355X SPX: cu 32, waves 1280 -> cwsr 0x15A3000, ctl 0x3000, BO 0xAD68000.
+; MI300X SPX: 8 XCCs, 38 CUs/XCC, 64 KiB LDS/CU, 1520 waves/XCC
+; -> cwsr 0x1621000, ctl 0x3000, debug 0xBE00, BO 0xB167000.
 ; ----------------------------------------------------------------------------
 kfd_cwsr_sizes:
     push rbx
-    push rbp
     push r12
     push r13
     push r14
@@ -496,7 +495,6 @@ kfd_cwsr_sizes:
     KFD_PROP r13d,k_prop_num_xcc
     KFD_PROP r14d,k_prop_arrays
     KFD_PROP r15d,k_prop_arr_eng
-    KFD_PROP ebp,k_prop_lds_kb
     ; cu_num
     mov eax,ebx
     xor edx,edx
@@ -516,21 +514,27 @@ kfd_cwsr_sizes:
     jbe .wave_ok
     mov ecx,eax
 .wave_ok:
+    test ecx,ecx
+    jz .bad
     mov r14d,ecx
-    ; wg_data
-    mov eax,ebp
-    shl eax,10
-    add eax,0x80000 + 0x4000 + 0x1000
-    imul eax,ebx
-    add eax,4095
+    ; Some drivers omit one or both sizes; keep the advertised value if positive.
+    lea rdi,[props_buf]
+    lea rsi,[k_prop_ctl]
+    call kfd_parse_prop_u32
+    test rax,rax
+    jg .have_ctl
+    lea eax,[r14*8 + 40 + 8 + 4095]
     and eax,-4096
-    mov r12d,eax
-    ; ctl_stack, cwsr
-    lea eax,[r14*8 + 40 + 8]
-    add eax,4095
-    and eax,-4096
+.have_ctl:
     mov [q_ctl_size],eax
-    add eax,r12d
+    lea rdi,[props_buf]
+    lea rsi,[k_prop_cwsr]
+    call kfd_parse_prop_u32
+    test rax,rax
+    jg .have_cwsr
+    imul eax,ebx,(0x80000 + 0x4000 + 0x10000 + 0x1000)
+    add eax,[q_ctl_size]
+.have_cwsr:
     mov [q_cwsr_size],eax
     ; debug
     mov ecx,r14d
@@ -553,13 +557,12 @@ kfd_cwsr_sizes:
     pop r14
     pop r13
     pop r12
-    pop rbp
     pop rbx
     ret
 
 ; ----------------------------------------------------------------------------
 ; kfd_init() -> rax (0 on success, negative stage code on failure)
-;   -1 no usable gfx950 node   -2 open /dev/kfd   -4 ACQUIRE_VM
+;   -1 no usable gfx942 node   -2 open /dev/kfd   -4 ACQUIRE_VM
 ;   -5 bad node properties     -6..-9 BO alloc     -10 CREATE_QUEUE
 ;   -11 doorbell mmap
 ; ----------------------------------------------------------------------------
@@ -599,7 +602,7 @@ kfd_init:
     xor r12d,r12d
     mov dword [rsp+8],63
 
-    ; 2. Topology scan: first gfx 90500 node whose render node opens
+    ; 2. Skip missing and unreadable nodes, including read(2) returning EPERM.
 .node_lp:
     cmp r12d,[rsp+8]
     ja .e1
@@ -644,7 +647,7 @@ kfd_init:
     lea rdi,[props_buf]
     lea rsi,[k_prop_gfx_ver]
     call kfd_parse_prop_u32
-    cmp rax,KFD_GFX950
+    cmp rax,KFD_GFX942
     jne .node_next
     lea rdi,[props_buf]
     lea rsi,[k_prop_drm_minor]
@@ -722,7 +725,7 @@ kfd_init:
     add rax,0x00100000
     mov [va_sig],rax            ; ring end + 0x200000 : completion signal
     add rax,0x00100000
-    mov [va_cwsr],rax           ; ring end + 0x300000 : CWSR BO (~174 MiB on MI355X)
+    mov [va_cwsr],rax           ; ring end + 0x300000 : CWSR BO (~177 MiB on MI300X)
     add rax,[q_cwsr_alloc]
     add rax,0x1FFFFF
     and rax,-0x200000
@@ -1077,6 +1080,8 @@ kfd_dispatch:
 ; while the host still writes packets. Preserves rbx, rbp, r12..r15.
 ; ----------------------------------------------------------------------------
 kfd_enqueue:
+    cmp r8d,KFD_MAX_LDS_BYTES
+    ja .bad_lds
     mov r10,[wptr_val]
     call kfd_ring_room
     mov eax,r10d
@@ -1156,6 +1161,16 @@ kfd_enqueue:
     pop rbx
     inc qword [prof_n]
     jmp .prof_done
+.bad_lds:
+    lea rdi,[m_lds]
+    call kfd_print_str
+    mov edi,r8d
+    call kfd_print_hex64
+    lea rdi,[m_nl]
+    call kfd_print_str
+    mov edi,5
+    mov eax,SYS_exit
+    syscall
 
 ; ----------------------------------------------------------------------------
 ; kfd_prof_mark(rdi = value): records {current dispatch index, value} (up to

@@ -2,25 +2,55 @@
 # ktest_remote.sh <local_job_dir>
 # Runs build/ktest on <dir>/job.bin and writes <dir>/out.bin.
 # KTEST_HOST=<ssh host>: copies <dir>/job.bin and build/ktest to
-#   ~/${KTEST_DIR:-plasm-run}/ktest/<dir name> on that host, runs ktest there and
+#   ~/${KTEST_DIR:-plasm-gfx942}/ktest/<dir name> on that host, runs ktest there and
 #   copies out.bin back. Without KTEST_HOST, ktest runs locally in <dir>.
-# KTEST_RUNNER=<command>: optional prefix for the ktest command (for example a
-#   GPU lock or device-selection wrapper); default: run ktest directly.
+# KTEST_RUNNER: optional whitespace-separated command prefix, for example
+#   "srun --jobid=$JOB_ID --overlap -t 10". No shell syntax or quoting.
 # PLASM_PROF=1 in the environment: also copies plasm_prof.bin back (see ktime.py).
 # KTEST_VRAM=1: the arena is in VRAM (use it for timing).
 set -eu
-J=$(cd "$1" && pwd); N=$(basename "$J")
-K=$(cd "$(dirname "$0")" && pwd)/build/ktest
-RUN=${KTEST_RUNNER:-}
-if [ -z "${KTEST_HOST:-}" ]; then
-    rm -f "$J/out.bin" "$J/plasm_prof.bin"
-    (cd "$J" && $RUN "$K" job.bin out.bin ${KTEST_VRAM:+vram}) || true
-    exit 0
+job=$(cd -- "${1:?usage: ktest_remote.sh <local_job_dir>}" && pwd)
+ktest=$(cd -- "$(dirname "$0")" && pwd)/build/ktest
+read -r -a runner <<< "${KTEST_RUNNER:-}"
+args=(job.bin out.bin)
+if [[ -n ${KTEST_VRAM:-} ]]; then
+    args+=(vram)
 fi
-H=$KTEST_HOST
-R=${KTEST_DIR:-plasm-run}/ktest/$N
-ssh -o BatchMode=yes -o LogLevel=ERROR $H "mkdir -p ~/$R && rm -f ~/$R/out.bin ~/$R/plasm_prof.bin" 2>/dev/null
-rsync -a "$K" "$J/job.bin" $H:$R/ 2>/dev/null
-ssh -o BatchMode=yes -o LogLevel=ERROR $H "cd ~/$R && ${PLASM_PROF:+PLASM_PROF=1} $RUN ./ktest job.bin out.bin ${KTEST_VRAM:+vram}" 2>/dev/null || true
-rsync -a $H:$R/out.bin "$J/out.bin" 2>/dev/null
-[ -n "${PLASM_PROF:-}" ] && rsync -a $H:$R/plasm_prof.bin "$J/plasm_prof.bin" 2>/dev/null || true
+rm -f "$job/out.bin" "$job/plasm_prof.bin"
+if [[ -z ${KTEST_HOST:-} ]]; then
+    (cd "$job" && "${runner[@]}" "$ktest" "${args[@]}")
+else
+    remote=${KTEST_DIR:-plasm-gfx942}/ktest/${job##*/}
+    if [[ $remote == /* || /$remote/ == */../* ]]; then
+        echo 'KTEST_DIR must be relative to the remote home directory' >&2
+        exit 1
+    fi
+    printf -v dir '%q' "$remote"
+    printf -v command '%q ' "${runner[@]}" ./ktest "${args[@]}"
+    ssh -n -o BatchMode=yes "$KTEST_HOST" "mkdir -p -- $dir"
+    rsync -acs "$ktest" "$job/job.bin" "$KTEST_HOST:$remote/"
+    ssh -n -o BatchMode=yes "$KTEST_HOST" "
+        set -e
+        cd -- $dir
+        rm -f out.bin plasm_prof.bin
+        for output in out.bin ${PLASM_PROF:+plasm_prof.bin}; do
+            : >\"\$output\"
+        done
+        ${PLASM_PROF:+PLASM_PROF=1} $command
+        for output in out.bin ${PLASM_PROF:+plasm_prof.bin}; do
+            : <\"\$output\"
+            test -s \"\$output\" || { echo \"ktest: missing or empty \$output\" >&2; exit 1; }
+        done"
+    rsync -as "$KTEST_HOST:$remote/out.bin" "$job/"
+    if [[ -n ${PLASM_PROF:-} ]]; then
+        rsync -as "$KTEST_HOST:$remote/plasm_prof.bin" "$job/"
+    fi
+fi
+if [[ ! -s $job/out.bin ]]; then
+    echo 'ktest: missing or empty out.bin' >&2
+    exit 1
+fi
+if [[ -n ${PLASM_PROF:-} && ! -s $job/plasm_prof.bin ]]; then
+    echo 'ktest: missing or empty plasm_prof.bin' >&2
+    exit 1
+fi

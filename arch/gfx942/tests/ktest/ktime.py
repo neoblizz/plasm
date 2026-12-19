@@ -16,17 +16,24 @@ from pathlib import Path
 import numpy as np
 
 
-def main():
-    f = Path(sys.argv[1]).read_bytes()
-    skip = int(sys.argv[2]) if len(sys.argv) > 2 else 2
+def read_profile(path):
+    """Return dispatch records and CP durations in microseconds, in issue order."""
+    f = Path(path).read_bytes()
     magic, n, _ = struct.unpack_from("<4sII", f, 0)
-    assert magic == b"PRF1", magic
+    if magic != b"PRF1":
+        raise ValueError(f"invalid profile magic: {magic!r}")
     off = 64 + 256
     rec = np.frombuffer(
         f, dtype=np.dtype([("ko", "<u8"), ("grid", "<u4"), ("block", "<u2"), ("bar", "<u2")]), count=n, offset=off
     )
     sig = np.frombuffer(f, dtype="<u8", count=n * 8, offset=off + 16 * n).reshape(n, 8)
     dur = (sig[:, 5].astype(np.int64) - sig[:, 4].astype(np.int64)) / 100.0
+    return rec, dur
+
+
+def main():
+    rec, dur = read_profile(sys.argv[1])
+    skip = int(sys.argv[2]) if len(sys.argv) > 2 else 2
     keys = list(zip(rec["ko"].tolist(), rec["grid"].tolist()))
     order = list(dict.fromkeys(keys))
     base = min(k for k, _ in order)

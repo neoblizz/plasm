@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx942/tests/smoke/kfd_smoke.asm - zero-libc, zero-ROCm /dev/kfd smoke test (gfx950)
+; arch/gfx942/tests/smoke/kfd_smoke.asm - zero-libc, zero-ROCm /dev/kfd smoke test (gfx942)
 ;
 ;  Phase 0: one BARRIER_AND packet with a completion signal (no kernel).
 ; Phase 1: kfd_dispatch of k_smoke over 64 workgroups x 256 work-items
@@ -14,6 +14,7 @@ default rel
 %include "kfd_consts.inc"
 
 extern kfd_init
+extern kfd_hdp_ptr
 extern kfd_alloc
 extern kfd_dispatch
 extern kfd_enqueue
@@ -31,14 +32,16 @@ extern kfd_print_hex64
 %define ARENA_SIZE      0x40000
 
 section .rodata
-m_start:        db 'KFD-GFX950: initializing /dev/kfd + AQL queue...',10,0
-m_p0:           db 'KFD-GFX950 phase 0 PASS: barrier packet completed (doorbell + CP OK)',10,0
-m_p1:           db 'KFD-GFX950 phase 1 PASS: 16384/16384 wave64 lanes, 64 workgroups (kfd_dispatch)',10,0
-m_p2:           db 'KFD-GFX950 phase 2 PASS: 200 queued dispatches + kfd_sync, last write wins',10,0
-m_pass:         db '*** KFD-GFX950 SMOKE PASS (ZERO LIBC / ZERO ROCM) ***',10,0
-m_fail_stage:   db 'KFD-GFX950 FAIL stage=',0
+m_start:        db 'KFD-GFX942: initializing /dev/kfd + AQL queue...',10,0
+m_queue:        db 'KFD-GFX942: CREATE_QUEUE accepted',10,0
+m_hdp:          db 'KFD-GFX942: HDP flush page mapped',10,0
+m_p0:           db 'KFD-GFX942 phase 0 PASS: barrier packet completed (doorbell + CP OK)',10,0
+m_p1:           db 'KFD-GFX942 phase 1 PASS: 16384/16384 wave64 lanes, 64 workgroups (kfd_dispatch)',10,0
+m_p2:           db 'KFD-GFX942 phase 2 PASS: 200 queued dispatches + kfd_sync, last write wins',10,0
+m_pass:         db '*** KFD-GFX942 SMOKE PASS (ZERO LIBC / ZERO ROCM) ***',10,0
+m_fail_stage:   db 'KFD-GFX942 FAIL stage=',0
 m_fail_ret:     db ' ret=0x',0
-m_fail_mis:     db 'KFD-GFX950 MISMATCH gid=',0
+m_fail_mis:     db 'KFD-GFX942 MISMATCH gid=',0
 m_nl:           db 10,0
 
 align 64
@@ -105,8 +108,15 @@ _start:
     call kfd_init
     test rax,rax
     js .e_init
+    lea rdi,[m_queue]
+    call kfd_print_str
+    cmp qword [kfd_hdp_ptr],0
+    je .phase0
+    lea rdi,[m_hdp]
+    call kfd_print_str
 
     ; ---- phase 0: one BARRIER_AND packet, no kernel ----
+.phase0:
     call kfd_sync
     test rax,rax
     js .e_sync0

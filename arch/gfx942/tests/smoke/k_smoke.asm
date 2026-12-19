@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx942/tests/smoke/k_smoke.asm - hand-assembled CDNA4 (gfx950) wave64 smoke kernel
+; arch/gfx942/tests/smoke/k_smoke.asm - hand-assembled CDNA3 (gfx942) wave64 smoke kernel
 ;
 ; out[gid] = gid * 3 + base, gid = workgroup_id_x * 256 + workitem_id_x
 ; 256 work-items per workgroup = 4 wave64 waves. A grid of many workgroups
@@ -7,7 +7,7 @@
 ; for every XCC.
 ; Layout:
 ;   +0x000 .. +0x03F : 64-byte HSA kernel_descriptor_t (entry_off = 256)
-;   +0x100 ..        : gfx950 machine code (COMPUTE_PGM is 256-byte aligned)
+;   +0x100 ..        : gfx942 machine code (COMPUTE_PGM is 256-byte aligned)
 ; Kernarg: { u64 out_ptr, u32 base }   SGPRs: s[0:1] kernarg ptr, s2 tgid_x
 ; ============================================================================
 

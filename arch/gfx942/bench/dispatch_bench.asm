@@ -20,7 +20,7 @@ align 16
 INCBIN_K kb_empty, "build/k_empty.bin"
 INCBIN_K kb_store, "build/k_store.bin"
 INCBIN_K kb_load, "build/k_load.bin"
-; header, grid (work-items), kernel (0 empty, 1 store)
+; header, grid (work-items), kernel (0 empty, 1 store, 2 load; +4 for a VRAM kernarg)
 cfg:
     dd 0x0B02, 64, 2
     dd 0x0B02, 4096, 2

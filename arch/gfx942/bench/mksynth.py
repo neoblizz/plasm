@@ -1,4 +1,4 @@
-"""mksynth.py build <job_dir> <cfg> <n_wg> | wall <job_dir> - synthetic decode
+"""mksynth.py build <job_dir> <cfg> <n_wg> - synthetic decode
 layer as dispatched phases vs one persistent kernel (k_mksynth).
 
 cfg: disp (one queued launch per phase), pers (one launch, grid barriers), nob (one launch, no barriers: the streaming floor),
@@ -9,7 +9,7 @@ weights come from HBM, not MALL. The marked region runs RUNS x 8 layers.
 
     make build/k_mksynth.bin
     python3 mksynth.py build jobs/ms_disp disp 256
-    KTEST_VRAM=1 ../ktest/ktest_remote.sh jobs/ms_disp    # prints KTEST WALL_NS
+    KTEST_VRAM=1 ../tests/ktest/ktest_remote.sh jobs/ms_disp    # prints KTEST WALL_NS
 """
 
 import math
@@ -19,10 +19,10 @@ from pathlib import Path
 
 import numpy as np
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "tests" / "ktest"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "ktest"))
 from ktest import Job, Kernarg
 
+HERE = Path(__file__).resolve().parent
 # hc_dn, up_mix, qkvz+ba, gdn (2 MB read + 8 MB write), norm_gate, out_proj,
 # hc_dn, up_mix, shexp_gu+router, rtr_dedup, shexp_dn, moe_gu, moe_dn
 LAYER_MB = [2.3, 1.0, 14.3, 10.0, 0.13, 4.7, 2.3, 1.0, 2.2, 0.01, 0.6, 28.0, 17.0]
@@ -63,11 +63,10 @@ def build(d, cfg, nwg):
             ka = Kernarg().ptr(pool).ptr(act).ptr(ctr).ptr(table).u32(0).u32(nph).u32(mode).u32(nwg)
             j.launch(k, ka, grid_x=nwg * 256, block_x=256, queued=True, mark=mark)
     j.write(f"{d}/job.bin")
-    print(
-        f"{cfg} nwg {nwg}: {nph} phases/run, {layer_bytes / 1e6:.1f} MB/layer, "
-        f"ideal {layer_bytes / 6.5e12 * 1e6:.1f} us/layer at 6.5 TB/s"
-    )
+    print(f"{cfg} nwg {nwg}: {nph} phases/run, {layer_bytes / 1e6:.1f} MB/layer, {RUNS * LAYERS} timed layers")
 
 
 if __name__ == "__main__":
+    if len(sys.argv) != 5 or sys.argv[1] != "build" or sys.argv[3] not in ("disp", "pers", "nob", "pf"):
+        raise SystemExit("usage: mksynth.py build <job_dir> disp|pers|nob|pf <n_wg>")
     build(*sys.argv[2:5])

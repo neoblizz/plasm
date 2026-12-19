@@ -1,9 +1,11 @@
-# arch/gfx942/bench/Makefile - dispatch-overhead benchmark (gfx950)
+# arch/gfx942/bench/Makefile - dispatch-overhead benchmark (gfx942)
 ROOT := ../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx942/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
 NASMH := nasm -Wall -Werror -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx942/runtime
+.PHONY: all probes
 all: $(BUILD)/dispatch_bench
+probes: all $(BUILD)/k_gridbar.bin $(BUILD)/k_kapatch.bin $(BUILD)/k_karead.bin $(BUILD)/k_mksynth.bin
 $(BUILD):
 	mkdir -p $@
 $(BUILD)/%.bin: %.asm $(ROOT)/toolchain/isa/cdna3_gfx942.inc | $(BUILD)

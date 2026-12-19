@@ -1,8 +1,8 @@
 ; ============================================================================
-; arch/gfx942/runtime/kfd_consts.inc - AMDKFD ioctl ABI & HSA AQL layout (gfx950)
+; arch/gfx942/runtime/kfd_consts.inc - AMDKFD ioctl ABI & HSA AQL layout (gfx942)
 ;
 ; Same ioctl ABI as gfx1201. Checked against the amdgpu 6.14.14 DKMS source
-; and /usr/include/linux/kfd_ioctl.h. The gfx950 driver uses only the AQL
+; and /usr/include/linux/kfd_ioctl.h. The gfx942 driver uses only the AQL
 ; queue path; the GFX12 SH register and PM4 values below are not used.
 ; ============================================================================
 
@@ -62,6 +62,7 @@
 ; --- KFD_IOC_QUEUE_TYPE ---
 %define KFD_QUEUE_TYPE_COMPUTE      0
 %define KFD_QUEUE_TYPE_COMPUTE_AQL  2
+%define KFD_MAX_LDS_BYTES           65536
 
 ; --- GFX12 (RDNA4) PM4 SH_REG offsets (relative to SET_SH_REG_START 0x2C00) ---
 %define SH_COMPUTE_START_X          0x0204

@@ -1,4 +1,4 @@
-"""ktest.py - build ktest job files and run them on an MI355X (gfx950).
+"""ktest.py - build ktest job files and run them on an MI300X (gfx942).
 
 Typical use (inside the build container for building, then the
 runner on the host):
@@ -109,6 +109,8 @@ class Job:
         (ktest prints KTEST WALL_NS until the end of the job).
         nobar=True (with queued): no AQL barrier bit, the launch may overlap the
         previous one (engine ENQ ..., 0)."""
+        if not 0 <= lds <= 65536:
+            raise ValueError(f"gfx942 group_segment_size must be 0..65536 bytes, got {lds}")
         assert code_off % 256 == 0
         for _ in range(int(os.environ.get("KTEST_REPS", "1"))):
             # one kernarg copy per launch: ktest relocates ptr fields in place
