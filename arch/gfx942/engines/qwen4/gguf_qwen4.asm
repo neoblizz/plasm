@@ -6,7 +6,7 @@
 ;   - Parses GGUF v3 metadata & tensor index (all 911 tensors)
 ;   - Uploads Shard 1 data incl. token_embd.weight (~22 GiB) and the Shard 2
 ;     Engram table per_layer_token_embd.weight (IQ4_NL, ~11.5 GiB) into
-;     contiguous 1 GiB KFD_ALLOC_VRAM_PUBLIC chunks on MI355X (288 GiB HBM)
+;     contiguous 1 GiB KFD_ALLOC_VRAM_PUBLIC chunks on MI300X (192 GiB HBM)
 ;     for the GPU lookup kernels (k_tok_embed, k_ple_lookup); the host mmaps
 ;     stay for the host lookups of the prefill
 ; ============================================================================
@@ -22,7 +22,7 @@ extern kfd_print_str
 extern kfd_print_hex64
 
 %ifdef FP8
-%define MAX_TENSORS     2048    ; plasm-fp8.gguf: 1036 tensors
+%define MAX_TENSORS     2048    ; plasm-fp8.gguf: 1025 tensors
 %else
 %define MAX_TENSORS     1024
 %endif
@@ -126,8 +126,8 @@ m_vl_tot:       db 10,'  total weight VRAM bytes 0x',0
 align 4
 f_2m9:          dd 0x3B000000   ; 2^-9 (e4m3fn subnormal step)
 %else
-m_uploading:    db 'QWEN4-KFD: uploading 22.0 GiB weights + token_embd to MI355X VRAM...',10,0
-m_uploaded:     db 'QWEN4-KFD: VRAM upload complete! Shard 2 Engram (11.5 GiB) uploaded to VRAM.',10,0
+m_uploading:    db 'QWEN4-KFD: uploading weights + token_embd to MI300X VRAM...',10,0
+m_uploaded:     db 'QWEN4-KFD: VRAM upload complete! Shard 2 Engram uploaded to VRAM.',10,0
 %endif
 m_err_gguf:     db 'QWEN4-KFD FATAL: GGUF load error code=0x',0
 m_nl:           db 10,0
@@ -477,7 +477,7 @@ calc_row_bytes:
 ; ============================================================================
 ; alloc_vram_chunks(rdi = bytes, rsi = host src) -> rax = VRAM base
 ; Allocates contiguous 1 GiB KFD_ALLOC_VRAM_PUBLIC chunks covering rdi bytes
-; (checks that the chunk VAs are contiguous) and copies rdi bytes from rsi.
+; The FP8 build defers the copy until expert tensors have been identified.
 ; ============================================================================
 alloc_vram_chunks:
     push rbx
@@ -507,6 +507,7 @@ alloc_vram_chunks:
     shl rax,30
     cmp rax,r12
     jb .lp
+%ifndef FP8
     mov rdi,r14
     mov rsi,r13
     mov rcx,r12
@@ -515,6 +516,7 @@ alloc_vram_chunks:
     mov rcx,r12
     and ecx,7
     rep movsb
+%endif
     mov rax,r14
     pop r14
     pop r13
@@ -527,6 +529,103 @@ alloc_vram_chunks:
 .bad_va:
     mov rdi,0xDEAD0005
     jmp gg_fatal
+
+%ifdef FP8
+; Only the routed experts and their block scales feed hardware FP8. The
+; software PLE decoders and the read-only host mapping keep the GGUF bytes.
+%macro MARK_EXPERT 3
+    cmp dword [rax+GGTensor.type],%1
+    jne .bad
+    cmp dword [rax+GGTensor.k],%2
+    jne .bad
+    cmp dword [rax+GGTensor.n],%3
+    jne .bad
+    cmp dword [rax+GGTensor.experts],Q4_N_EXPERT
+    jne .bad
+%if %1 = GGML_TYPE_F32
+    mov qword [rax+GGTensor.bytes],((%2) * (%3) * Q4_N_EXPERT * 4)
+%else
+    mov qword [rax+GGTensor.bytes],((%2) * (%3) * Q4_N_EXPERT)
+%endif
+%endmacro
+
+; Visit marked spans in file order (not necessarily tensor-directory order).
+; Stream straight from the mmap to the BAR, writing every byte exactly once.
+upload_fp8_weights:
+    mov rsi,[s1_data]
+    mov rdi,[g_vram_weights]
+    pcmpeqb xmm4,xmm4
+    psllw xmm4,15
+    packsswb xmm4,xmm4
+    pcmpeqb xmm5,xmm5
+    pxor xmm5,xmm4
+.next:
+    lea rax,[tensors]
+    mov rcx,[tensor_count]
+    xor edx,edx
+    mov r8,[g_fp8_data_bytes]
+.scan:
+    cmp qword [rax+GGTensor.bytes],0
+    je .skip
+    mov r9,[rax+GGTensor.offset]
+    cmp r9,[g_fp8_data_bytes]
+    jae .bad
+    cmp r9,r8
+    jae .skip
+    mov r8,r9
+    mov rdx,rax
+.skip:
+    add rax,GGTensor_size
+    dec rcx
+    jnz .scan
+    mov rcx,r8
+    add rcx,[s1_data]
+    sub rcx,rsi
+    jb .bad
+    rep movsb
+    test rdx,rdx
+    jz .done
+    mov rcx,[rdx+GGTensor.bytes]
+    mov qword [rdx+GGTensor.bytes],0
+    add r8,rcx
+    cmp r8,[g_fp8_data_bytes]
+    ja .bad
+    cmp dword [rdx+GGTensor.type],GGML_TYPE_F32
+    je .scale
+    ; Finite e4m3fn values halve under FNUZ, except -0 (0x80 -> 0).
+    ; Map both OCP NaNs (0x7f, 0xff) to the FNUZ NaN (0x80).
+.weight:
+    movdqu xmm0,[rsi]
+    movdqa xmm1,xmm0
+    pcmpeqb xmm1,xmm4
+    pandn xmm1,xmm0
+    pand xmm0,xmm5
+    pcmpeqb xmm0,xmm5
+    movdqa xmm2,xmm0
+    pand xmm2,xmm4
+    pandn xmm0,xmm1
+    por xmm0,xmm2
+    movdqu [rdi],xmm0
+    add rsi,16
+    add rdi,16
+    sub rcx,16
+    jnz .weight
+    jmp .next
+.scale:
+    movups xmm0,[rsi]
+    addps xmm0,xmm0
+    movups [rdi],xmm0
+    add rsi,16
+    add rdi,16
+    sub rcx,16
+    jnz .scale
+    jmp .next
+.done:
+    ret
+.bad:
+    mov edi,0xDEAD0006
+    jmp gg_fatal
+%endif
 
 ; ============================================================================
 ; qwen4_load_models(rdi = shard1_path, rsi = shard2_path) -> rax = 0
@@ -696,8 +795,6 @@ qwen4_load_models:
     add rdx,[s1_data]
     mov eax,[rdx]
     mov [ple_mult+24],rax       ; f32 scale -> k_ple_lookup params + 24 (mult[3], unused)
-    lea rdi,[m_uploaded]
-    call kfd_print_str
 %else
     ; 2. Upload size = end of token_embd.weight (last tensor of shard 1, Q5_K
     ;    248320 x 1408 B): the decode loop embeds tokens on the GPU
@@ -849,6 +946,9 @@ qwen4_load_models:
     lea rsi,[s_ffn_gexp]
     call build_blk_name
     call gg_find_tensor_req
+%ifdef FP8
+    MARK_EXPERT GGML_TYPE_F8_E4M3, Q4_N_EMBD, Q4_N_FF_EXP
+%endif
     mov rdx,[rax+GGTensor.offset]
     add rdx,r12
     mov [rbx+Q4Layer.ffn_gate_exps],rdx
@@ -866,6 +966,9 @@ qwen4_load_models:
     lea rsi,[s_ffn_uexp]
     call build_blk_name
     call gg_find_tensor_req
+%ifdef FP8
+    MARK_EXPERT GGML_TYPE_F8_E4M3, Q4_N_EMBD, Q4_N_FF_EXP
+%endif
     mov rdx,[rax+GGTensor.offset]
     add rdx,r12
     mov [rbx+Q4Layer.ffn_up_exps],rdx
@@ -883,6 +986,9 @@ qwen4_load_models:
     lea rsi,[s_ffn_dexp]
     call build_blk_name
     call gg_find_tensor_req
+%ifdef FP8
+    MARK_EXPERT GGML_TYPE_F8_E4M3, Q4_N_FF_EXP, Q4_N_EMBD
+%endif
     mov rdx,[rax+GGTensor.offset]
     add rdx,r12
     mov [rbx+Q4Layer.ffn_down_exps],rdx
@@ -897,14 +1003,23 @@ qwen4_load_models:
     mov [rbx+Q4Layer.stride_down_exp],rax
 %ifdef FP8
     RESOLVE_BLK s_ffn_gexp_s, Q4Layer.ffn_gate_exps_s
+    MARK_EXPERT GGML_TYPE_F32, Q4_N_EMBD / 128, Q4_N_FF_EXP / 128
     RESOLVE_BLK s_ffn_uexp_s, Q4Layer.ffn_up_exps_s
+    MARK_EXPERT GGML_TYPE_F32, Q4_N_EMBD / 128, Q4_N_FF_EXP / 128
     RESOLVE_BLK s_ffn_dexp_s, Q4Layer.ffn_down_exps_s
+    MARK_EXPERT GGML_TYPE_F32, Q4_N_FF_EXP / 128, Q4_N_EMBD / 128
 %endif
 
     add rbx,Q4Layer_size
     inc r13d
     cmp r13d,(Q4_N_LAYER + 1)
     jb .layer_lp
+
+%ifdef FP8
+    call upload_fp8_weights
+    lea rdi,[m_uploaded]
+    call kfd_print_str
+%endif
 
     ; 6. Build compact 64K Q4_0 draft head (75.5 MB) in VRAM from host mmap output.weight
     mov rdi,0x4800000           ; 75,497,472 bytes (exact!)

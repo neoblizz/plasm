@@ -1,5 +1,5 @@
 ; ============================================================================
-; df_host.inc - DFlash2 block drafter (gfx950) host side: load + enqueue.
+; df_host.inc - DFlash2 block drafter (gfx942) host side: load + enqueue.
 ; Build mode -DDRAFT_DF2 (make MTP_K=7 DF2=1; MTP_K=3 DF2=1 verifies only d0..d2 with B=4): main.asm includes this file
 ; next to pf_host.inc (inside .text, after the ALLOC_KA / ENQ / PREG macros;
 ; it switches to .rodata / .bss for its data and returns to .text). Kernel
@@ -24,7 +24,6 @@
 %define DF_KS_GEMV      (DF_CODE_BASE + 0x0000)     ; 16 KiB (11.7 KiB)
 %define DF_KS_NORM      (DF_CODE_BASE + 0x4000)     ; 8 KiB slots
 %define DF_KS_CONV0     (DF_CODE_BASE + 0x6000)
-%define DF_KS_ATTN      (DF_CODE_BASE + 0x8000)
 %define DF_KS_KVRING    (DF_CODE_BASE + 0xA000)
 %define DF_KS_SELECT    (DF_CODE_BASE + 0xC000)
 %ifdef FP8
@@ -39,14 +38,15 @@
 %define DF_KS_DN_PRE_V2 (DF_CODE_BASE + 0x20000)    ; 12 KiB (k_df_dn_pre_v2, 9.10 KiB)
 %define DF_KS_REPACK_FP8 (DF_CODE_BASE + 0x25000)   ; 4 KiB  (k_repack_bf16_to_fp8, 1.89 KiB)
 %define DF_KS_LMHEAD_FP8 (DF_CODE_BASE + 0x26000)   ; 12 KiB (k_df_lmhead_fp8_b7_topk16, 10.20 KiB)
-%define DF_KS_ATTN_V3   (DF_CODE_BASE + 0x29000)    ; 16 KiB (k_df_attn_v3, 15.75 KiB)
-%define DF_CODE_SIZE    0x2D000
+%define DF_KS_ATTN_V3   (DF_CODE_BASE + 0x29000)
+%define DF_CODE_SIZE    0x30000
 %else
 %define DF_KS_LMHEAD    (DF_CODE_BASE + 0xE000)
 %define DF_KS_TOPK      (DF_CODE_BASE + 0x10000)
 %define DF_KS_MERGE     (DF_CODE_BASE + 0x12000)
 %define DF_KS_TAPCOPY   (DF_CODE_BASE + 0x14000)
-%define DF_CODE_SIZE    0x15000
+%define DF_KS_ATTN      (DF_CODE_BASE + 0x15000)
+%define DF_CODE_SIZE    0x18000
 %endif
 
 %define DF_V            Q4_N_VOCAB                  ; 248320
@@ -133,7 +133,7 @@ g_df_w:         resq 1          ; VRAM blob (df_pack.py layout)
 g_df_st:        resq 1          ; VRAM state (DF_ST_*)
 %ifdef FP8
 g_df_w_mfma:    resq 1          ; 100% lossless MFMA_Q8_128 shadow repack of DFlash2 Q8_0 matrices (boot 0.25 ms)
-g_df_lm_w_fp8:  resq 1          ; 248K MFMA-packed FP8 E4M3FN draft-only LM head (target g_output_w untouched BF16!)
+g_df_lm_w_fp8:  resq 1          ; 248K MFMA-packed FP8 E4M3FNUZ draft-only LM head (target g_output_w untouched BF16!)
 g_df_lm_w_sc:   resq 1          ; per-128-K BF16 scales [248320][16]
 %endif
 g_df_off:       resq 68         ; blob offset table (host copy)
@@ -258,6 +258,9 @@ df_init:
     lea rdi,[rbx+DF_ST_ATTN_WS]
     mov ecx,(4096 / 8)
     rep stosq
+    lea rdi,[rbx+DF_ST_VR]
+    mov ecx,(5 * DF_RING / 8)
+    rep stosq
     mov dword [rbx+DF_ST_TOK],DF_MASK_TOK
     mov rax,[g_ka_base]
     mov [g_ka_ptr],rax
@@ -272,7 +275,7 @@ df_init:
     mov qword [r9+0x20],0
     ENQ KSLOT_TOK_EMBED, Q4_N_EMBD, 256, 0, 1
 %ifdef FP8
-    ; Allocate & GPU-repack draft-only 248K FP8 E4M3FN LM head (0.25 ms; target g_output_w stays untouched BF16!)
+    ; Allocate and repack the draft-only E4M3FNUZ head; the target g_output_w stays BF16.
     mov rdi,0x1ED00000          ; 0x1E500000 (W_fp8) + 0x794000 (W_scale) rounded up
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
     call kfd_alloc
@@ -517,7 +520,7 @@ df_enq_draft:
     PREG r9+0x30, 1, 0
     PREG r9+0x34, 1, 0
     DF_P 0x38, rbx+DF_ST_ATTN_WS
-    ENQ DF_KS_ATTN_V3, (256 * 512), 512, 81920, 1
+    ENQ DF_KS_ATTN_V3, (256 * 512), 512, 48128, 1
     ; 2b. Cross-sublayer fused o_proj + norm1 + dyn_f + conv0_f + gate_up + SwiGLU -> DF_ST_MQ
     ALLOC_KA r9
     DF_P  0x00, rbx+DF_ST_MQ
@@ -573,7 +576,7 @@ df_enq_draft:
     ENQ DF_KS_DN_PRE_V2, (256 * 512), 512, 10240, 1
 %assign _i _i + 1
 %endrep
-    ; 3. 1-dispatch 248K FP8 E4M3FN Draft LM Head + Fused Exact Top-16 (DF_ST_HP already computed by L=4 tm=2!)
+    ; 3. 1-dispatch 248K FP8 E4M3FNUZ Draft LM Head + Fused Exact Top-16 (DF_ST_HP already computed by L=4 tm=2!)
     ALLOC_KA r9
     DF_P 0x00, rbx+DF_ST_TV
     DF_P 0x08, rbx+DF_ST_TI
@@ -707,7 +710,7 @@ df_enq_draft:
     DF_P 0x60, rbx+DF_ST_CTR+0x14000
     ENQ DF_KS_SELECT, (25 * 512), 512, 13312, 1
 %else
-    ENQ DF_KS_SELECT, 64, 64, 124992, 1
+    ENQ DF_KS_SELECT, 64, 64, 9920, 1
 %endif
     pop r14
     pop r13

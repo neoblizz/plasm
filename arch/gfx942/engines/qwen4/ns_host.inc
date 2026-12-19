@@ -212,7 +212,7 @@ run_gemv_q4_0_bn:
     shl edx,11 + NS_MF_TSH      ; ceil(M / 128) * 8 * T * h WGs of 256 h lanes
     mov ecx,r8d
     shl ecx,8
-    imul r8d,r8d,4 * 16512      ; LDS: 4 h waves * 16512 B
+    imul r8d,r8d,4 * 5632       ; LDS: 4 h waves * 5632 B
     add rdi,KSLOT_GEMV_Q4_0_MFC
     jmp kfd_enqueue
 .mf:                            ; k_gemv_q4_0_mf: 64 rows per WG
@@ -233,7 +233,7 @@ run_gemv_q4_0_bn:
     add rdi,KSLOT_GEMV_Q4_0_BN_LX
     mov rsi,r11
     mov ecx,256
-    imul r8d,r8d,5              ; LDS = 4 tokens * K/32 * 40 B
+    mov r8d,20480
     mov r9d,r10d
     mov byte [ns_mode],1
     jmp kfd_enqueue
@@ -306,7 +306,7 @@ run_ns_head:
     mov rsi,r11
     mov edx,NS_HEAD_G * 8 * N_SEQ
     mov ecx,8 * N_SEQ
-    mov r8d,118784
+    mov r8d,61440
     mov byte [ns_mode],1
     call kfd_enqueue
     ALLOC_KA r9
@@ -370,7 +370,8 @@ run_ns_bf16:
     NS_G4_SEG 0, ACT_TOPK_IDS, 8
     NS_G4_SEG 1, ACT_TOPK_W, 8
     NS_G4_SEG 2, ACT_CUR_Q8, 640
-    ENQ KSLOT_NS_G4, 3*256, 256, 0, 1
+    mov byte [ns_mode],2
+    ENQ KSLOT_NS_G4, 3*4*256, 256, 0, 1
     ALLOC_KA r9
     lea rdx,[rbx+ACT_TOPK_IDS]
     mov [r9+0x00],rdx
@@ -438,6 +439,7 @@ run_ns_bf16:
     mov dword [r9+0x00],NS_SEQ_STRIDE
     mov dword [r9+0x04],1               ; scatter
     NS_G4_SEG 0, ACT_MOE_OUT, Q4_N_EMBD
-    ENQ KSLOT_NS_G4, 256, 256, 0, 1
+    mov byte [ns_mode],2
+    ENQ KSLOT_NS_G4, 4*256, 256, 0, 1
 %endmacro
 %endif

@@ -1,13 +1,15 @@
 ; ============================================================================
 ; ns_run.inc - N_SEQ driver, included in _start after the prompt is tokenized
 ; (r13 = prompt tokens in tok_hist). --synth-isl: sequence s gets the c = 1
-; synthetic prompt with seed + s + NS_BASE. Else prompt tokens 3 and 4
-; (the first two user characters; the prompt must start with "00") become the
-; digits of s + NS_BASE. All prompts have the same length, so one batched step
+; synthetic prompt with seed + s + NS_BASE. For chat, replace a leading "00"
+; after the second <|im_start|> and the two tokens of "user\n" with the digits
+; of s + NS_BASE. Other prompts are copied unchanged. One batched step
 ; per position (qwen4_forward_token, all sequences) does prefill and decode.
 ; Greedy, --max-tokens tokens per sequence (no EOS stop), no MTP. Prints the
 ; token ids per sequence and a Summary line, then exits.
 ; ============================================================================
+extern g_tok_im_start
+%define NS_ZERO_TOKEN 15
 [section .rodata]
 ..@ns_m_hdr:   db 'N_SEQ ',0
 ..@ns_m_np:    db ' prompt tokens ',0
@@ -25,6 +27,7 @@
 ..@ns_m_itl:   db '  Mean ITL = decode step (us): ',0
 ..@ns_m_pf:    db '  Prefill step (us): ',0
 ..@ns_m_sum:   db 'Summary: N_SEQ ',0
+..@ns_m_range: db 'N_SEQ: numbered prompts require sequence IDs in 00..99',10,0
 __SECT__
     mov [ns_np],r13
     lea rdi,[..@ns_m_hdr]
@@ -49,6 +52,32 @@ __SECT__
     lea rdi,[m_nl]
     call kfd_print_str
 
+    xor r15d,r15d
+%ifndef PROMPT_IDS
+    cmp dword [g_synth_isl],0
+    jne .ns_setup
+    mov rcx,r13
+    lea rdi,[tok_hist]
+    mov eax,[g_tok_im_start]
+    repne scasd
+    repne scasd
+    cmp rcx,4
+    jb .ns_setup
+    cmp dword [rdi+8],NS_ZERO_TOKEN
+    jne .ns_setup
+    cmp dword [rdi+12],NS_ZERO_TOKEN
+    jne .ns_setup
+    lea r15,[r13+2]
+    sub r15,rcx
+%if NS_BASE < 0 || NS_BASE + N_SEQ > 100
+    lea rdi,[..@ns_m_range]
+    call kfd_print_str
+    mov edi,1
+    mov eax,SYS_exit
+    syscall
+%endif
+%endif
+.ns_setup:
     xor ebp,ebp                 ; s
 .ns_init:
     mov r12,rbp
@@ -115,15 +144,16 @@ __SECT__
     lea rsi,[tok_hist]
     mov rcx,[ns_np]
     rep movsd
+    test r15d,r15d
+    jz .ns_s_next
     lea eax,[rbp+NS_BASE]
     xor edx,edx
     mov ecx,10
     div ecx
-    mov ecx,[tok_hist+12]       ; token of the first user character ('0')
-    add eax,ecx
-    add edx,ecx
-    mov [r12+ACT_TOK_HIST+12],eax
-    mov [r12+ACT_TOK_HIST+16],edx
+    add eax,NS_ZERO_TOKEN
+    add edx,NS_ZERO_TOKEN
+    mov [r12+r15*4+ACT_TOK_HIST],eax
+    mov [r12+r15*4+ACT_TOK_HIST+4],edx
 .ns_s_next:
     inc ebp
     cmp ebp,N_SEQ

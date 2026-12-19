@@ -22,13 +22,13 @@
 %define PF_DUMP_ALL     128         ; dump: all 40 layers if n <= PF_DUMP_ALL, else layer 39 only
 
 ; prefill kernel range 0xB0000-0xC7FFF
-%define KSLOT_PF_GEMM       0xB0000     ; 4 KiB: k_pf_gemm_bf16, 3.0 KiB
+%define KSLOT_PF_GEMM       0xC4000     ; 8 KiB: k_pf_gemm_bf16, split MFMA + BF16 RNE
 %define KSLOT_PF_KSUM       0xB1000     ; 1 KiB: k_pf_ksum
 %define KSLOT_PF_LO_SILU    0xB1400     ; 1 KiB: k_pf_lo_silu
 %define KSLOT_PF_ROWDOT     0xB1800     ; 1 KiB: k_pf_rowdot
 %define KSLOT_PF_MOE_RED    0xB1C00     ; 1 KiB: k_pf_moe_red
 %define KSLOT_PF_CONV4_T    0xB2000     ; 2 KiB: k_pf_conv4_t, 1.7 KiB
-%define KSLOT_PF_GDN_PREP   0xB2800     ; 1 KiB: k_pf_gdn_prep
+%define KSLOT_PF_GDN_PREP   0xB0000     ; 4 KiB: k_pf_gdn_prep
 %define KSLOT_PF_MOE_XQ     0xB2C00     ; 1 KiB: k_pf_moe_xq
 %define KSLOT_PF_GDN_DELTA  0xB3000     ; 8 KiB: k_pf_gdn_delta, 7.4 KiB
 %define KSLOT_PF_MOE_SORT   0xB5000     ; 4 KiB: k_pf_moe_sort, 2.5 KiB
@@ -1004,7 +1004,7 @@ pf_ffn:
     shr eax,4
     add eax,256                 ; max tiles = P / 128 + 256
     shl eax,11                  ; * 4 * 512
-    PENQ KSLOT_MOE_GGU_FP8, eax, 512, 81920, 1
+    PENQ KSLOT_MOE_GGU_FP8, eax, 512, 47104, 1
     ALLOC_KA r9                 ; down -> y [pick id][2048] (unweighted)
     PA 0x00, PF_Y
     mov rax,[r15+Q4Layer.ffn_down_exps]
@@ -1020,7 +1020,7 @@ pf_ffn:
     shr eax,4
     add eax,256
     shl eax,12                  ; * 8 * 512
-    PENQ KSLOT_MOE_GDN_FP8, eax, 512, 70144, 1
+    PENQ KSLOT_MOE_GDN_FP8, eax, 512, 35072, 1
     ALLOC_KA r9                 ; topk-weighted sum in slot order -> PF_MOE
     PA 0x00, PF_MOE
     PA 0x08, PF_Y
