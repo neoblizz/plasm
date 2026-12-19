@@ -51,9 +51,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdow
 plasm/
 ├── Makefile                    # make verify | test-cpu | gfx1151 | clean (no GPU needed)
 ├── toolchain/
-│   ├── isa/                    # Pure NASM ISA macros (rdna4_gfx12.inc, gfx1250_strict.inc, cdna4_gfx950.inc)
+│   ├── isa/                    # Pure NASM ISA macros (rdna4_gfx12.inc, gfx1250_strict.inc, cdna3_gfx942.inc, cdna4_gfx950.inc)
 │   └── verify/                 # Disassembler/static verifiers (amdgpu.py, cdna4_verify.py)
 ├── arch/                       # One folder per GPU: runtime/, engines/, tests/, bench/, tools/
+│   ├── gfx942/                 # CDNA3 (MI300X): wave64 AQL runtime, engines, tests and benchmarks
 │   ├── gfx950/                 # CDNA4 (MI355X)
 │   │   ├── runtime/            # AQL /dev/kfd driver (kfd.asm)
 │   │   ├── engines/            # qwen4, dense, glm53_744b, glm53_flash, kimi_k3, minimax_m31
@@ -96,7 +97,8 @@ make -j verify   # assemble & statically verify every kernel, link & check every
 make test-cpu    # CPU tests: serving, GPUVM unit test, gfx1151 QSA reference checks
 ```
 Needs NASM >= 3.0, GNU binutils, gcc >= 14 and python3 with numpy, plus ROCm LLVM
-for gfx950, gfx1151 and gfx1250 (`LLVM=/opt/rocm/llvm/bin`, the default).
+for gfx942, gfx950, gfx1151 and gfx1250 (`LLVM=/opt/rocm/llvm/bin`, the default).
+For MI300X only, use `make verify-gfx942`. See the [gfx942 guide](arch/gfx942/README.md) for live Slurm, smoke, kernel and Qwen4 runs.
 
 ### Bare-Metal UEFI (`BOOTX64_QWEN4_DFLASH2.EFI` & `BOOTX64_QWEN4.EFI`)
 ```bash

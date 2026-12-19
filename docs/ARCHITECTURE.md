@@ -4,6 +4,7 @@
 
 1. **Bare-Metal UEFI (`baremetal/`)**: Boots directly from UEFI firmware (`BOOTX64_QWEN4.EFI`) with no operating system, initializes the Navi 48 GPU from cold boot, and runs Qwen4-35B-A3B at **214.19 tok/s**.
 2. **Linux `/dev/kfd` (`arch/gfx1201/`)**: Static zero-`libc` x86-64 ELF binaries speaking raw `ioctl(/dev/kfd)` + AQL user-mode queues directly to the GPU, reaching **367.81 tok/s** with DFlash2 speculative decoding.
+   - **AMD Instinct MI300X ([`arch/gfx942/`](../arch/gfx942/README.md))**: The CDNA3 Linux target uses wave64 kernels and an AQL queue shared across the eight XCCs in SPX mode. The runtime selects accessible KFD nodes with `gfx_target_version 90402`; the queue uses per-XCC context-save sizes and a system-scope barrier for host synchronization.
 
 ![Plasm Architecture](plasm_architecture.svg)
 
