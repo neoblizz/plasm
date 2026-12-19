@@ -1,15 +1,14 @@
 ; ============================================================================
-; qwen4/kernels/k_df_lmhead_fp8_b7_topk16.asm - CDNA4 (gfx950)
-; Ultra-Fast 248K FP8 E4M3FN DFlash2 Draft-Only LM Head (M=248320, K=2048, B=7)
+; qwen4/kernels/k_df_lmhead_fp8_b7_topk16.asm - CDNA3 (gfx942)
+; Ultra-Fast 248K FP8 E4M3FNUZ DFlash2 Draft-Only LM Head (M=248320, K=2048, B=7)
 ; with Fused Single-Barrier wg_max-Filtered Exact Top-16 Extraction!
 ;
 ; Architecture:
-;   1. Strided Persistent GEMM (512 WGs x 4 waves/WG = 2 WGs/CU on 256 CUs,
-;      ~6.7-6.9 TB/s HBM3E!):
+;   1. Strided Persistent GEMM (512 WGs x 4 waves/WG, 2 WGs fit per CU):
 ;      - Strided across 8 HBM3E stacks (rb = tgid*4 + w + iter*2048) for max BW.
 ;      - MFMA-packed W_fp8 (508.56 MB) + BF16 per-128-K W_scale (7.95 MB) built
 ;        once at boot by k_repack_bf16_to_fp8.asm (ZERO LDS transpose!).
-;      - On-the-fly X_f32[7][2048] -> E4M3FN + F32 scales in 16.5 KiB LDS.
+;      - On-the-fly X_f32[7][2048] -> E4M3FNUZ + F32 scales in 16.5 KiB LDS.
 ;      - Stores <=512 rows x 7 tokens into 14 KiB LDS_OUT (0 global writes!)
 ;        while tracking per-lane running (V_WMAX, V_WITER) at zero extra cost.
 ;   2. Stage 1 (~0.2 us): Reduce (V_WMAX, V_WITER) -> 7 floats wg_max[t][tgid]
@@ -31,7 +30,7 @@
 ; Kernarg (96 B):
 ;   +0x00 u64 out_tv      f32 [7][out_stride] (DF_ST_TV; or logits in MODE_LOGITS)
 ;   +0x08 u64 out_ti      u32 [7][out_stride] (DF_ST_TI)
-;   +0x10 u64 W_fp8       MFMA-packed E4M3FN [M/16][16][2][64][16 B] (508.56 MB)
+;   +0x10 u64 W_fp8       MFMA-packed E4M3FNUZ [M/16][16][2][64][16 B] (508.56 MB)
 ;   +0x18 u64 W_scale     BF16 [M/16][4][16][4] (7.95 MB)
 ;   +0x20 u64 X_f32       f32 [7][2048] (DF_ST_X + 8192, stride 8192 B)
 ;   +0x28 u64 scr_pv      scratch (>= 24 KiB -> fits directly in DF_ST_PV 28 KiB!)
@@ -164,9 +163,9 @@ times (256 - 64) db 0
 
     C4_S_MOV_B32_LIT     25, 0x7FFFFFFF
     C4_S_MOV_B32_LIT     26, 0x2EDBE6FF
-    C4_S_MOV_B32_LIT     27, 0x3B124925
-    C4_S_MOV_B32_LIT     28, 0x43E00000
-    C4_S_MOV_B32_LIT     29, 0xC3E00000
+    C4_S_MOV_B32_LIT     27, 0x3B888889
+    C4_S_MOV_B32_LIT     28, 0x43700000
+    C4_S_MOV_B32_LIT     29, 0xC3700000
     C4_S_WAITCNT_LGKMCNT 0
 
 %if NWAVES == 8
@@ -321,7 +320,7 @@ times (256 - 64) db 0
     %else
       C4_S_WAITCNT         0, 0
     %endif
-    C4_V_MFMA_F32_16X16X128_FP8 (V_P0 + 4 * _s), _wc, _xc, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X (V_P0 + 4 * _s), _wc, _xc, R_IMM(0)
   %assign _s (_s + 1)
   %endrep
 
@@ -480,12 +479,10 @@ times (256 - 64) db 0
 
     ; ---- STAGE 1: Reduce (V_WMAX, V_WITER) across g=0..3 & 4 waves ----
     ; Pairwise max keeping smallest V_WITER on equal V_WMAX!
-    C4_V_MOV_B32         14, R_VSRC(V_WMAX)
-    C4_V_MOV_B32         15, R_VSRC(V_WITER)
-    C4_HAZ_DPP
-    C4_V_PERMLANE16_SWAP_B32 14, V_WMAX
-    C4_V_PERMLANE16_SWAP_B32 15, V_WITER
-    C4_HAZ_DPP
+%assign _mask 16
+%rep 2
+    C4_XOR_SHUF_X        14, V_WMAX, _mask, 14
+    C4_XOR_SHUF_X        15, V_WITER, _mask, 15
     C4_V_CMP_E64         OP_CMP_GT_F32, 30, R_VSRC(14), R_VSRC(V_WMAX)
     C4_V_CMP_E64         OP_CMP_EQ_F32, 32, R_VSRC(14), R_VSRC(V_WMAX)
     C4_V_CMP_E64         C4_OP_CMP_LT_U32, 34, R_VSRC(15), R_VSRC(V_WITER)
@@ -493,20 +490,8 @@ times (256 - 64) db 0
     C4_S_OR_B64          30, 30, 32
     C4_V_CNDMASK_B32_E64 V_WMAX,  R_VSRC(V_WMAX),  R_VSRC(14), 30
     C4_V_CNDMASK_B32_E64 V_WITER, R_VSRC(V_WITER), R_VSRC(15), 30
-
-    C4_V_MOV_B32         14, R_VSRC(V_WMAX)
-    C4_V_MOV_B32         15, R_VSRC(V_WITER)
-    C4_HAZ_DPP
-    C4_V_PERMLANE32_SWAP_B32 14, V_WMAX
-    C4_V_PERMLANE32_SWAP_B32 15, V_WITER
-    C4_HAZ_DPP
-    C4_V_CMP_E64         OP_CMP_GT_F32, 30, R_VSRC(14), R_VSRC(V_WMAX)
-    C4_V_CMP_E64         OP_CMP_EQ_F32, 32, R_VSRC(14), R_VSRC(V_WMAX)
-    C4_V_CMP_E64         C4_OP_CMP_LT_U32, 34, R_VSRC(15), R_VSRC(V_WITER)
-    C4_S_AND_B64         32, 32, 34
-    C4_S_OR_B64          30, 30, 32
-    C4_V_CNDMASK_B32_E64 V_WMAX,  R_VSRC(V_WMAX),  R_VSRC(14), 30
-    C4_V_CNDMASK_B32_E64 V_WITER, R_VSRC(V_WITER), R_VSRC(15), 30
+%assign _mask (_mask * 2)
+%endrep
 
     ; Lanes 0..6 write (wave_max, wave_iter) to LDS_XS / LDS_KEY
     C4_S_LSHL_B32        26, 24, R_IMM(5)           ; w * 32

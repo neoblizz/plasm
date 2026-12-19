@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_df_lmhead_q4_0_b7.asm - CDNA4 (gfx950) DFlash2 draft LM head:
+; qwen4/kernels/k_df_lmhead_q4_0_b7.asm - CDNA3 (gfx942) DFlash2 draft LM head:
 ; chunked R=128 Q4_0 x Q8_1 GEMV for the 7 draft rows (K = 2048), f32 logits out.
 ; Base: k_lmhead_q4_0_b4_r128.asm (same load pipeline: 1 wave64 per 128 rows,
 ; 32 groups of 4 rows, 3 rotating load buffers, lane = Q4_0 block).
@@ -127,7 +127,7 @@ times (256 - 64) db 0
     C4_HAZ_DPP
 %assign %%i 0
 %rep 8
-    C4_V_PERMLANE32_SWAP_B32 (V_P + (%1) + %%i), (V_P + (%1) + %%i + 8)
+    C4_PERMLANE32_SWAP_X (V_P + (%1) + %%i), (V_P + (%1) + %%i + 8), V_T, V_T + 1, 40
 %assign %%i (%%i + 1)
 %endrep
     C4_HAZ_DPP
@@ -139,7 +139,7 @@ times (256 - 64) db 0
     C4_HAZ_DPP
 %assign %%i 0
 %rep 4
-    C4_V_PERMLANE16_SWAP_B32 (V_P + (%1) + %%i), (V_P + (%1) + %%i + 4)
+    C4_PERMLANE16_SWAP_X (V_P + (%1) + %%i), (V_P + (%1) + %%i + 4), V_T, V_T + 1, 40
 %assign %%i (%%i + 1)
 %endrep
     C4_HAZ_DPP

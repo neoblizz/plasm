@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_df_topk16_merge.asm - CDNA4 (gfx950) DFlash2 top-16 stage 2:
+; qwen4/kernels/k_df_topk16_merge.asm - CDNA3 (gfx942) DFlash2 top-16 stage 2:
 ; merge up to 64 sorted lists of 16 (val, idx) pairs (the k_df_topk16 stage-1
 ; output) into the exact top-16 of the row, sorted (value desc, index asc).
 ; One wave64 per row; lane s holds list s in VGPRs (head = pair 0).
@@ -59,13 +59,9 @@ times (256 - 64) db 0
     PSEL                 V_T, V_T + 1
 %endmacro
 
-%macro PSTEP_SWAP 1                 ; C4_V_PERMLANE16_SWAP_B32 / 32
-    C4_V_MOV_B32         V_T, R_VSRC(V_CV)
-    C4_V_MOV_B32         V_T + 1, R_VSRC(V_CI)
-    C4_HAZ_DPP
-    %1                   V_T, V_CV
-    %1                   V_T + 1, V_CI
-    C4_HAZ_DPP
+%macro PSTEP_XOR 1
+    C4_XOR_SHUF_X        V_T, V_CV, %1, V_T
+    C4_XOR_SHUF_X        V_T + 1, V_CI, %1, V_T + 1
     PSEL                 V_T, V_T + 1
 %endmacro
 
@@ -85,7 +81,7 @@ times (256 - 64) db 0
     C4_S_LOAD_DWORDX4    12, 0, 32                  ; nlists, in_stride, out_stride
     C4_S_WAITCNT_LGKMCNT 0
     C4_V_MOV_B32_LIT     V_NINF, 0xFF800000
-    C4_V_MOV_B32_LIT     V_NIDX, 0xFFFFFFFF
+    C4_V_MOV_B32         V_NIDX, R_NEG(1)
 
     ; lane s < nlists: addr = (row * in_stride + s * 16) * 4
     C4_S_MUL_I32         36, 2, 13
@@ -127,8 +123,8 @@ times (256 - 64) db 0
     PSTEP_DPP            DPP_QUAD_PERM(2,3,0,1)
     PSTEP_DPP            DPP_ROW_HALF_MIRROR
     PSTEP_DPP            DPP_ROW_MIRROR
-    PSTEP_SWAP           C4_V_PERMLANE16_SWAP_B32
-    PSTEP_SWAP           C4_V_PERMLANE32_SWAP_B32
+    PSTEP_XOR            16
+    PSTEP_XOR            32
 
     ; lane 0 stores round r
     C4_S_AND_SAVEEXEC_B64 32, 24

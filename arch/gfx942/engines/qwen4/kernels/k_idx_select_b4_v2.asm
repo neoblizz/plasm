@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_idx_select_b4_v2.asm - CDNA4 (gfx950) Native B=4 Adaptive
+; qwen4/kernels/k_idx_select_b4_v2.asm - CDNA3 (gfx942) Native B=4 Adaptive
 ; Multi-WG x 8-Wave Wave-Private-Pass0 Early-Exit QSA Indexer Top-512!
 ;
 ; 100% DROP-IN 40 B kernarg replacement for k_idx_select.asm (bit-exact
@@ -114,7 +114,7 @@ times (256 - 64) db 0
     C4_GLOBAL_LOAD_DWORDX4 20, 5, 22, 64, 0
     C4_S_WAITCNT_VMCNT   0
 
-    C4_V_MFMA_F32_16X16X128_FP8 24, 8, 16, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 24, 8, 16, R_IMM(0)
     C4_HAZ_MFMA_F8
     C4_S_MOV_B32_LIT     35, 0x7FFFFFFF
 %assign _i 0

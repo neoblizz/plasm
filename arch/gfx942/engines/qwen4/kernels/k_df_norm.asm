@@ -193,7 +193,11 @@ times (256 - 64) db 0
 .no_xst:
 %assign _k 0
 %rep 8
+%if _k == 0
+    C4_S_MOV_B32         25, R_IMM(0)
+%else
     C4_S_MOV_B32_LIT     25, _k * 256
+%endif
     C4_V_ADD_U32         V_GID, 25, 0
     WAVE64_QUANT_Q8_1    V_H + _k, V_GID, 6, V_QT, 28
 %assign _k _k + 1

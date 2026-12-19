@@ -1,11 +1,11 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_gu_fp8.asm - CDNA4 (gfx950) MoE gate + up + SwiGLU,
-; FP8 e4m3 experts with 128x128 F32 block scales (make FP8=1), B = 1 (draft /
+; qwen4/kernels/k_moe_gu_fp8.asm - CDNA3 (gfx942) MoE gate + up + SwiGLU,
+; FP8 e4m3fnuz experts with 128x128 F32 block scales (make FP8=1), B = 1 (draft /
 ; prefill token) and B = 4 (verify, deduplicated experts), one source.
 ;
 ; Numerics (vLLM fp8 block MoE, activation_scheme dynamic): x (f32) -> bf16
-; (RNE) -> per token and 128-group: s = max(amax, 1e-10) * (1/448),
-; q = e4m3(clamp(x * rcp(s), +-448)). Per 128-K block: P = sum q * w (fp8
+; (RNE) -> per token and 128-group: s = max(amax, 1e-10) * (1/240),
+; q = e4m3fnuz(clamp(x * rcp(s), +-240)). Per 128-K block: P = sum q * w (fp8
 ; MFMA, f32), acc += P * w_scale * s. h = bf16_RNE(silu(gate) * up).
 ;
 ; Kernarg (80 B):
@@ -166,8 +166,8 @@ times (256 - 64) db 0
     C4_S_WAITCNT         0, 0
 %assign _j 0
 %rep 4
-    C4_V_MFMA_F32_16X16X128_FP8 (140 + 4 * _j), (32 + 8 * _j), (96 + 8 * _j), R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 (156 + 4 * _j), (64 + 8 * _j), (96 + 8 * _j), R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X (140 + 4 * _j), (32 + 8 * _j), (96 + 8 * _j), R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X (156 + 4 * _j), (64 + 8 * _j), (96 + 8 * _j), R_IMM(0)
 %assign _j (_j + 1)
 %endrep
 %assign _j 0

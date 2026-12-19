@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_q4_0_b4_lx.asm - CDNA4 (gfx950) B=4 Q4_0 x Q8_1 GEMV,
+; qwen4/kernels/k_gemv_q4_0_b4_lx.asm - CDNA3 (gfx942) B=4 Q4_0 x Q8_1 GEMV,
 ; K = 2048 or 4096, x shared through LDS (perf pass bw).
 ;
 ; Same math, lane mapping and reduce-scatter as k_gemv_q4_0_b4_fast: one wave
@@ -21,6 +21,7 @@
 ; ============================================================================
 bits 64
 %include "cdna3_gfx942.inc"
+%include "reduce_scatter.inc"
 
 %ifdef B8                       ; -DB8: 8 tokens (k_gemv_q4_0_b8_lx.bin): tokens 4..7 (x at +0x30 x1,
 CDNA4_KERNEL_DESC 256, 64, 40960, 200, 64, 0x80   ; y at +0x38 y1, same strides) run the same per-row
@@ -117,31 +118,17 @@ times (256 - 64) db 0
 %assign _i (_i + 1)
 %endrep
 
-    ; reduce-scatter over 64 lanes: lane L -> vrow (L >> 2) & 3 of token L >> 4
-    C4_HAZ_DPP
-%assign _i 0
-%rep 8
-    C4_V_PERMLANE32_SWAP_B32 (V_P + _i), (V_P + _i + 8)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 8
-    C4_V_ADD_F32         (V_P + _i), R_VSRC(V_P + _i), (V_P + _i + 8)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 (V_P + _i), (V_P + _i + 4)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 4
-    C4_V_ADD_F32         (V_P + _i), R_VSRC(V_P + _i), (V_P + _i + 4)
-%assign _i (_i + 1)
-%endrep
+%ifdef B8
+    REDUCE_GROUP         %1
+%endif
+%endmacro
+
+; B4 and BN share this tail between both K paths to fit the 5 KiB code slot.
+; Lane L -> vrow (L >> 2) & 3 of token L >> 4. B8/BN reload W from V_SAVE.
+%macro REDUCE_GROUP 1
+    ; The unpacked weights are dead after the last dot, before any refill into V_QS0.
+    QWEN_RS_ADD_F32      32, V_P, 8, 0, V_QS0
+    QWEN_RS_ADD_F32      16, V_P, 4, 0, V_QS0
     C4_HAZ_DPP
     C4_VOP2_DPP          C4_RED_ADD_F32, V_P + 0, V_P + 0, V_P + 0, DPP_ROW_ROR(8), 0xF, 0x3, 0
     C4_VOP2_DPP          C4_RED_ADD_F32, V_P + 1, V_P + 1, V_P + 1, DPP_ROW_ROR(8), 0xF, 0x3, 0
@@ -155,11 +142,12 @@ times (256 - 64) db 0
     C4_HAZ_DPP
     C4_V_ADD_F32_DPP     (V_OUT + (%1)), V_P, V_P, DPP_QUAD_PERM(2,3,0,1)
 
-%if %2
     ; K = 4096: odd quads (vrow 1, 3) += even quad (vrow 0, 2) -> real row sum
+    C4_S_CMP_EQ_U32      12, R_IMM(0)
+    C4_S_CBRANCH_SCC1    %%no_pair
     C4_HAZ_DPP
     C4_VOP2_DPP          C4_RED_ADD_F32, (V_OUT + (%1)), (V_OUT + (%1)), (V_OUT + (%1)), DPP_ROW_ROR(4), 0xF, 0xA, 0
-%endif
+%%no_pair:
 %endmacro
 
 ; ---- x of the wave from LDS: set %1 (0 / 1), token stride %2 bytes ----
@@ -387,7 +375,7 @@ times (256 - 64) db 0
     C4_V_MOV_B32         (V_OUT + 2), R_VSRC(V_OUT)
     C4_V_MOV_B32         V_OUT, R_VSRC(V_OUT + 1)
 %endif
-    C4_S_BRANCH          .store
+    C4_S_BRANCH          .finish
 .k4096:
     ; ================= K = 4096 =================
     X_LDS_READ           0, 5120
@@ -427,7 +415,10 @@ times (256 - 64) db 0
     C4_V_MOV_B32         V_OUT, R_VSRC(V_OUT + 1)
 %endif
 
-.store:
+.finish:
+%ifndef B8
+    REDUCE_GROUP         0
+%endif
     ; --- store: lanes (L & 3) == 0, (vrow & hs) == hs, row = (s35 + vrow) >> hs < M ---
     C4_V_ADD_U32         V_T, 35, V_VR
     C4_V_LSHRREV_B32     V_T, 12, V_T               ; row

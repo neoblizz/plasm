@@ -1,7 +1,7 @@
 ; ============================================================================
-; c4_extra_sample.inc - extra gfx950 encoders for k_sample (GPU sampling).
+; c4_extra_sample.inc - extra gfx942 encoders for k_sample (GPU sampling).
 ; Test lines: c4_extra_sample_tests.asm, checked with
-;   python3 toolchain/verify/cdna4_verify.py --inc arch/gfx942/engines/qwen4/kernels/c4_extra_sample.inc \
+;   python3 toolchain/verify/cdna4_verify.py --mcpu gfx942 --inc arch/gfx942/engines/qwen4/kernels/c4_extra_sample.inc \
 ;           --tests arch/gfx942/engines/qwen4/kernels/c4_extra_sample_tests.asm
 ; ============================================================================
 %ifndef C4_EXTRA_SAMPLE_INC

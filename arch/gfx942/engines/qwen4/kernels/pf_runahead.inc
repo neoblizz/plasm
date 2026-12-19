@@ -1,5 +1,5 @@
 ; ============================================================================
-; pf_runahead.inc - in-kernel run-ahead weight prefetch (gfx950).
+; pf_runahead.inc - in-kernel run-ahead weight prefetch (gfx942).
 ; The host adds extra WGs (tgid >= n_real) to a latency-bound kernel. They skip
 ; the body and stream read-only weight ranges of a later layer into the MALL
 ; with coalesced dwordx4 loads (results unused: outputs stay bit-identical).
@@ -8,7 +8,11 @@
 ; count x {u64 base, u32 n16, u32 0}. Uses s3..s13, v0..v7.
 ; ============================================================================
 %macro PF_ENTRY 1                       ; n_real WGs
+%if (%1) <= 64
+    C4_S_MOV_B32         3, R_IMM(%1)
+%else
     C4_S_MOV_B32_LIT     3, (%1)
+%endif
     C4_S_CMP_GE_U32      2, 3
     C4_S_CBRANCH_SCC1    pf_run_ahead
 %endmacro

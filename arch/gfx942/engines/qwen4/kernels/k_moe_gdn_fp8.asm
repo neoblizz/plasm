@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_gdn_fp8.asm - CDNA4 (gfx950) grouped MoE down, FP8 e4m3
+; qwen4/kernels/k_moe_gdn_fp8.asm - CDNA3 (gfx942) grouped MoE down, FP8 e4m3fnuz
 ; experts with 128x128 F32 block scales (make FP8=1), prefill chunks of T rows
 ; (picks sorted by expert, tiles of up to 128 picks of one expert: the
 ; weights of a tile are read once).
@@ -19,7 +19,7 @@
 ; Launch: block_x = 512, grid_x = max_tiles * 8 * 512 (tile = tgid >> 3, row
 ;   block rb = tgid & 7 = rows 256 rb .. +255; tiles >= ntile exit), lds = LDS_BYTES.
 ; Wave w: rows 256 rb + 32 w .. +31 (two MFMA row blocks), all weights in VGPRs;
-; hq / hs / pick ids of the tile staged in LDS once (wave w: picks 16 w .. +15).
+; hq / hs / pick ids staged in 64-pick halves (waves 0..3: picks 16 w .. +15).
 ; MFMA lane l: A row n = l & 15, K chunk c = l >> 4 (bytes 16c and 64 + 16c of
 ; each 128 block), B column n = pick 16 s + n of subtile s < S = ceil(cnt / 16).
 ; ============================================================================
@@ -28,9 +28,9 @@ bits 64
 %include "c4_extra_moe.inc"
 
 %define HROW        528             ; LDS bytes per pick row (512 + 16 pad)
-%define LDS_HS      67584           ; f32 [128][4]
-%define LDS_PK      69632           ; u32 [128] pick ids
-%define LDS_BYTES   70144
+%define LDS_HS      (64 * HROW)     ; f32 [64][4]
+%define LDS_PK      (LDS_HS + 1024) ; u32 [64] pick ids
+%define LDS_BYTES   (LDS_PK + 256)
 
 %define V_A         16              ; row block r, kb: +32 r + 8 kb
 %define V_BB        80              ; B buffer i at +40 i: hq kb at +8 kb, hs +32, pick +36
@@ -118,10 +118,12 @@ times (256 - 64) db 0
     C4_S_SUB_U32         32, 32, 29
     C4_S_MOV_B32_LIT     46, 128
     C4_S_MIN_U32         32, 32, 46
+.half:
     C4_S_ADD_U32         S_S, 32, R_IMM(15)
     C4_S_LSHR_B32        S_S, S_S, R_IMM(4)
+    C4_S_MIN_U32         S_S, S_S, R_IMM(4)
     ; staging (waves w < S): pk = tid >> 2, part = tid & 3, q = p0 + min(pk, cnt - 1)
-    C4_V_LSHRREV_B32     10, R_IMM(2), 0            ; pk
+    C4_V_LSHRREV_B32     10, R_IMM(2), 0            ; pk within this half
     C4_V_AND_B32         11, R_IMM(3), 0            ; part
     C4_S_CMP_GE_U32      24, S_S
     C4_S_CBRANCH_SCC1    .nostage
@@ -174,17 +176,17 @@ times (256 - 64) db 0
     C4_S_BARRIER
     BREAD                0, 0
 %assign _s 0
-%rep 8
+%rep 4
 %assign _o (V_BB + 40 * (_s & 1))
     C4_S_WAITCNT_LGKMCNT 0
-%if _s < 7
+%if _s < 3
     BREAD                (_s + 1), ((_s + 1) & 1)
 %endif
 %assign _r 0
 %rep 2
 %assign _k 0
 %rep 4
-    C4_V_MFMA_F32_16X16X128_FP8 (V_D + 16 * _r + 4 * _k), (V_A + 32 * _r + 8 * _k), (_o + 8 * _k), R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X (V_D + 16 * _r + 4 * _k), (V_A + 32 * _r + 8 * _k), (_o + 8 * _k), R_IMM(0)
 %assign _k (_k + 1)
 %endrep
 %assign _r (_r + 1)
@@ -216,11 +218,17 @@ times (256 - 64) db 0
     C4_GLOBAL_STORE_DWORDX4 12, (V_ACC + 4), 4, 64, 0
     C4_S_MOV_B64         S_EXEC, 44
     C4_V_ADD_U32         10, R_IMM(16), 10
-%if _s < 7
+%if _s < 3
     C4_S_CMP_LE_U32      S_S, R_IMM(_s + 1)
     C4_S_CBRANCH_SCC1    .done
 %endif
 %assign _s (_s + 1)
 %endrep
+    C4_S_CMP_LE_U32      32, R_IMM(64)
+    C4_S_CBRANCH_SCC1    .done
+    C4_S_SUB_U32         32, 32, R_IMM(64)
+    C4_S_ADD_U32         29, 29, R_IMM(64)
+    C4_S_BARRIER
+    C4_S_BRANCH          .half
 .done:
     C4_S_ENDPGM

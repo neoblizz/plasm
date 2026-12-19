@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_delta128_b4_fast.asm - CDNA4 (gfx950) 256-WG GDN Recurrence
+; qwen4/kernels/k_delta128_b4_fast.asm - CDNA3 (gfx942) 256-WG GDN Recurrence
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_delta128_b4_fast.asm (same 96 B
 ; kernarg, same outputs: S_out[0..3] and pre-norm out[t, hv, j] written in
 ; place over v at qkv + t*32768 + 16384 + hv*512 + j*4).
@@ -13,8 +13,8 @@
 ;   segment from 4 lanes as on gfx1201).
 ;   q/k: lane l holds q[2l], q[2l+1] (dwordx2) -> row i is in lane i >> 1 of
 ;   the same quad (quad = lane_k): DPP quad_perm broadcast as on gfx1201.
-;   Sum over lane_k (lane bits 2..5): row_ror:8, row_ror:4, permlane16_swap,
-;   permlane32_swap (result in all 16 lane_k lanes).
+;   Sum over lane_k (lane bits 2..5): row_ror:8, row_ror:4, XOR 16 and 32
+;   (result in all 16 lane_k lanes).
 ;
 ; Kernarg (96B):
 ;   +0x00: u64 gdn_out_q8_base (not used here; epilogue k_gdn_norm_gate_q8)
@@ -46,36 +46,8 @@ bits 64
 %endrep
 %assign _c 0
 %rep 4
-    C4_V_MOV_B32         (28+_c), R_VSRC(%1+_c)
-%assign _c (_c + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _c 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 (28+_c), (%1+_c)
-%assign _c (_c + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _c 0
-%rep 4
-    C4_V_ADD_F32         (%1+_c), R_VSRC(28+_c), (%1+_c)
-%assign _c (_c + 1)
-%endrep
-%assign _c 0
-%rep 4
-    C4_V_MOV_B32         (28+_c), R_VSRC(%1+_c)
-%assign _c (_c + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _c 0
-%rep 4
-    C4_V_PERMLANE32_SWAP_B32 (28+_c), (%1+_c)
-%assign _c (_c + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _c 0
-%rep 4
-    C4_V_ADD_F32         (%1+_c), R_VSRC(28+_c), (%1+_c)
+    C4_RED_PL16          C4_RED_ADD_F32, (%1+_c), (28+_c)
+    C4_RED_PL32          C4_RED_ADD_F32, (%1+_c), (28+_c)
 %assign _c (_c + 1)
 %endrep
 %endmacro

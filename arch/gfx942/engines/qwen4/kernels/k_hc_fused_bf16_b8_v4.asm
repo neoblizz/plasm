@@ -1,9 +1,9 @@
 ; ============================================================================
-; qwen4/kernels/k_hc_fused_bf16_b8_v4.asm - CDNA4 (gfx950) single-dispatch
+; qwen4/kernels/k_hc_fused_bf16_b8_v4.asm - CDNA3 (gfx942) single-dispatch
 ; fused True-B8 BF16 HC v4:
 ;   - 100% exact drop-in ABI for k_hc_fused_bf16_b8_v3.asm (same 128 B kernarg,
 ;     same grid_x = 256*512, block_x = 512, lds_bytes = 8704, same g_hc8_ctr
-;     window +0x240..+0xA44, <= 8192 B for KSLOT_HC_FUSED_BF16_B8 = 0xD6000!).
+;     window +0x240..+0xA44, 16 KiB code slot).
 ;   - Key MI355X SPX hardware optimizations over v3 (verified on GPU 0 / 05):
 ;     1. WD_CPOL = 0 (L2/MALL cached) + WU_CPOL = 2 (CPOL_NT):
 ;        map_tok_g_c (c=tgid&3, g=(tgid>>2)&15, tok=tgid>>6) places ALL 4 tokens
@@ -39,7 +39,7 @@
 ; Kernarg (128 B, exact drop-in for k_hc_fused_bf16_b8_v3.asm):
 ;   +0x00 u64 res_hc         float[4][4][2048] (h1 at +h1_off, or +131072 if h1_off==0)
 ;   +0x08 u64 block_out      float[4][2048]; 0 => norm-only (h1 at +h1_off, or +32768)
-;   +0x10 u64 lo_inj         ACT_HC_LO_INJ (inject_in=+1024; inj_out=+0 if M>256; h1 +h1_off or +8192)
+;   +0x10 u64 lo_inj         ACT_HC_LO_INJ (inject_in and inj_out at +1024; store only if M>256; h1 +h1_off or +8192)
 ;   +0x18 u64 shexp_out      float[4][2048]; 0 => none (h1 at +h1_off, or +32768)
 ;   +0x20 u64 shexp_gate     float[4][4] (h1 at +h1_off, or +64)
 ;   +0x28 u64 norm_w         float[4][2048] (shared across all 8 tokens)
@@ -60,12 +60,6 @@ bits 64
 %include "c4_extra_attn.inc"
 %include "c4_extra_bf16.inc"
 
-%ifnmacro C4_V_MFMA_F32_16X16X32_BF16 4
-%macro C4_V_MFMA_F32_16X16X32_BF16 4
-    dd (0xD3B50000 | ((%1) & 0xFF))
-    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
-%endmacro
-%endif
 %ifnmacro PF_VOP3P 6
 %macro PF_VOP3P 6
     dd (0xD3800000 | (((%1) & 0x7F) << 16) | ((((%6) >> 2) & 1) << 14) | ((%2) & 0xFF))
@@ -175,8 +169,8 @@ bits 64
 %define H8_P    48              ; P[t][c=0..3][4*l..4*l+3] (v48..v63)
 %define H8_INJ  64              ; inject 4 streams on tgid 1 (v64..v67)
 
-; NVGPR = 120 (<= 128 bucket -> identical 2 waves/SIMD), NSGPR = 64, LDS = 8704
-CDNA4_KERNEL_DESC 256, 128, 8704, 120, 64, 0x80
+; NVGPR = 124 (<= 128 bucket -> identical 2 waves/SIMD), NSGPR = 64, LDS = 8704
+CDNA4_KERNEL_DESC 256, 128, 8704, 124, 64, 0x80
 times (256 - 64) db 0
 
 ; Helper: s[dst:dst+1] = s[src:src+1] + (s55 != 0 ? s[52:53] : contig_imm)
@@ -198,20 +192,11 @@ times (256 - 64) db 0
 %endmacro
 
 %macro PL4 1
-    C4_V_MOV_B32         V_PL + 0, R_VSRC(V_F + 0)
-    C4_V_MOV_B32         V_PL + 1, R_VSRC(V_F + 1)
-    C4_V_MOV_B32         V_PL + 2, R_VSRC(V_F + 2)
-    C4_V_MOV_B32         V_PL + 3, R_VSRC(V_F + 3)
-    C4_HAZ_DPP
-    %1                   V_PL + 0, V_F + 0
-    %1                   V_PL + 1, V_F + 1
-    %1                   V_PL + 2, V_F + 2
-    %1                   V_PL + 3, V_F + 3
-    C4_HAZ_DPP
-    C4_VOP2              C4_RED_ADD_F32, V_F + 0, R_VSRC(V_PL + 0), V_F + 0
-    C4_VOP2              C4_RED_ADD_F32, V_F + 1, R_VSRC(V_PL + 1), V_F + 1
-    C4_VOP2              C4_RED_ADD_F32, V_F + 2, R_VSRC(V_PL + 2), V_F + 2
-    C4_VOP2              C4_RED_ADD_F32, V_F + 3, R_VSRC(V_PL + 3), V_F + 3
+%assign %%row 0
+%rep 4
+    %1                   C4_RED_ADD_F32, (V_F + %%row), (V_PL + %%row)
+%assign %%row (%%row + 1)
+%endrep
 %endmacro
 
 ; Lean Phase 2 pointer + address + warm-L2 NW/BLK prefetch + inj_sig setup
@@ -230,8 +215,8 @@ times (256 - 64) db 0
     C4_S_ADDC_U32        21, 11, R_IMM(0)
     C4_S_ADD_U32_LIT     22, 20, 2048               ; s[22:23] = c=2
     C4_S_ADDC_U32        23, 21, R_IMM(0)
-    C4_S_ADD_U32_LIT     24, 22, 2048               ; s[24:25] = c=3
-    C4_S_ADDC_U32        25, 23, R_IMM(0)
+    C4_S_ADD_U32_LIT     28, 22, 2048               ; s[28:29] = c=3; s24 still holds M
+    C4_S_ADDC_U32        29, 23, R_IMM(0)
     ; Per-token 16-byte contiguous rsq slot: P_h[tok_i][0] + 1040 + c*4 (1 single cache line per token!)
     C4_S_ADD_U32_LIT     56, 10, 1040
     C4_S_ADDC_U32        57, 11, R_IMM(0)
@@ -324,8 +309,8 @@ times (256 - 64) db 0
     C4_HAZ_TRANS
     PF_V_PK_MUL_F32      4,  R_VSRC(4),  R_VSRC(8),  3
     PF_V_PK_MUL_F32      6,  R_VSRC(6),  R_VSRC(50), 3
-    C4_V_CVT_PK_BF16_F32 4,  R_VSRC(4),  R_VSRC(5)
-    C4_V_CVT_PK_BF16_F32 5,  R_VSRC(6),  R_VSRC(7)
+    C4_CVT_PK_BF16_F32_X 4,  R_VSRC(4),  R_VSRC(5), 120, 121
+    C4_CVT_PK_BF16_F32_X 5,  R_VSRC(6),  R_VSRC(7), 120, 121
     C4_DS_WRITE_B64      H8_LOA, 4, H8_LDS_LOB
 %endmacro
 
@@ -576,7 +561,7 @@ times (256 - 64) db 0
 %rep 4
     PF_V_PK_MUL_F32      (V_R + 2*_k), R_VSRC(V_R + 2*_k), R_VSRC(V_W + 2*_k), 3
     PF_V_PK_MUL_F32      (V_R + 2*_k), R_VSRC(V_R + 2*_k), R_VSRC(44), 1
-    C4_V_CVT_PK_BF16_F32 (V_A + _k), R_VSRC(V_R + 2*_k), R_VSRC(V_R + 2*_k + 1)
+    C4_CVT_PK_BF16_F32_X (V_A + _k), R_VSRC(V_R + 2*_k), R_VSRC(V_R + 2*_k + 1), 120, 121
 %assign _k (_k + 1)
 %endrep
 .y_packed_done:
@@ -664,11 +649,11 @@ times (256 - 64) db 0
     C4_S_WAITCNT_VMCNT   5                          ; r0 ready (leaves 4 r1 + 1 H8_RES!)
 .ew_done:
 
-    ; Pipelined row 0 (32 v_dot2c) while row 1 returns from HBM!
+    ; Pipelined row 0 (32 BF16 dot) while row 1 returns from HBM!
 %assign _k 0
 %rep 16
-    C4_V_DOT2C_F32_BF16  (V_F + 0), R_VSRC(V_WB +  0 + _k), (V_XB0 + _k)
-    C4_V_DOT2C_F32_BF16  (V_F + 2), R_VSRC(V_WB +  0 + _k), (V_XB1 + _k)
+    C4_DOT2C_F32_BF16_X (V_F + 0), R_VSRC(V_WB +  0 + _k), (V_XB0 + _k), 120, 121
+    C4_DOT2C_F32_BF16_X (V_F + 2), R_VSRC(V_WB +  0 + _k), (V_XB1 + _k), 120, 121
 %assign _k (_k + 1)
 %endrep
     C4_S_CMP_EQ_U32      50, R_IMM(0)
@@ -690,8 +675,8 @@ times (256 - 64) db 0
 .pdot_r1:
 %assign _k 0
 %rep 16
-    C4_V_DOT2C_F32_BF16  (V_F + 1), R_VSRC(V_WB + 16 + _k), (V_XB0 + _k)
-    C4_V_DOT2C_F32_BF16  (V_F + 3), R_VSRC(V_WB + 16 + _k), (V_XB1 + _k)
+    C4_DOT2C_F32_BF16_X (V_F + 1), R_VSRC(V_WB + 16 + _k), (V_XB0 + _k), 120, 121
+    C4_DOT2C_F32_BF16_X (V_F + 3), R_VSRC(V_WB + 16 + _k), (V_XB1 + _k), 120, 121
 %assign _k (_k + 1)
 %endrep
     C4_HAZ_DOT
@@ -700,8 +685,8 @@ times (256 - 64) db 0
     DPP4                 DPP_QUAD_PERM(2,3,0,1)
     DPP4                 DPP_ROW_HALF_MIRROR
     DPP4                 DPP_ROW_MIRROR
-    PL4                  C4_V_PERMLANE16_SWAP_B32
-    PL4                  C4_V_PERMLANE32_SWAP_B32
+    PL4                  C4_RED_PL16
+    PL4                  C4_RED_PL32
 
     ; COALESCED WAVE-0 P[t][c][g*16..g*16+15] GATHER VIA 128 B LDS!
     C4_V_AND_B32         6, R_IMM(63), 0
@@ -732,8 +717,8 @@ times (256 - 64) db 0
     C4_V_MOV_B32         V_F5_1, R_IMM(0)
 %assign _k 0
 %rep 16
-    C4_V_DOT2C_F32_BF16  V_F5_0, R_VSRC(V_W5 + _k), (V_XB0 + _k)
-    C4_V_DOT2C_F32_BF16  V_F5_1, R_VSRC(V_W5 + _k), (V_XB1 + _k)
+    C4_DOT2C_F32_BF16_X V_F5_0, R_VSRC(V_W5 + _k), (V_XB0 + _k), 120, 121
+    C4_DOT2C_F32_BF16_X V_F5_1, R_VSRC(V_W5 + _k), (V_XB1 + _k), 120, 121
 %assign _k (_k + 1)
 %endrep
     C4_HAZ_DOT
@@ -997,7 +982,7 @@ times (256 - 64) db 0
     C4_GLOBAL_LOAD_DWORDX4 H8_P + 0,  4, 10, 0, CPOL_SC1
     C4_GLOBAL_LOAD_DWORDX4 H8_P + 4,  4, 20, 0, CPOL_SC1
     C4_GLOBAL_LOAD_DWORDX4 H8_P + 8,  4, 22, 0, CPOL_SC1
-    C4_GLOBAL_LOAD_DWORDX4 H8_P + 12, 4, 24, 0, CPOL_SC1
+    C4_GLOBAL_LOAD_DWORDX4 H8_P + 12, 4, 28, 0, CPOL_SC1
     C4_V_LSHRREV_B32     9, R_IMM(3), 3             ; c_upd = lane >> 3
     C4_V_LSHLREV_B32     9, R_IMM(2), 9             ; c_upd * 4 (1 single cache line per token!)
     C4_V_CMP_GT_U32      R_IMM(32), 3
@@ -1034,8 +1019,8 @@ times (256 - 64) db 0
     C4_V_MOV_B32         H8_D + 2, R_IMM(0)
     C4_V_MOV_B32         H8_D + 3, R_IMM(0)
     C4_S_WAITCNT_LGKMCNT 0
-    C4_V_MFMA_F32_16X16X32_BF16 H8_D, R_VSRC(H8_A0), R_VSRC(H8_B0), R_VSRC(H8_D)
-    C4_V_MFMA_F32_16X16X32_BF16 H8_D, R_VSRC(H8_A1), R_VSRC(H8_B1), R_VSRC(H8_D)
+    C4_MFMA_F32_16X16X32_BF16_X H8_D, R_VSRC(H8_A0), R_VSRC(H8_B0), R_VSRC(H8_D)
+    C4_MFMA_F32_16X16X32_BF16_X H8_D, R_VSRC(H8_A1), R_VSRC(H8_B1), R_VSRC(H8_D)
 
     ; Fill 16-cycle MFMA shadow with un-XOR addr + coalesced res_hc store + H8_XN compute!
     C4_S_LSHL_B32        31, 40, R_IMM(7)
@@ -1054,14 +1039,14 @@ times (256 - 64) db 0
 .skip_cr_st:
     ; Compute H8_XN = res_new * norm_w * rsq in registers (hot path combine, shexp==0 falls straight through!)
     C4_S_CMP_EQ_U32      32, R_IMM(0)
-    C4_S_CBRANCH_SCC1    .p2_xn_norm
+    C4_S_CBRANCH_SCC1    .p2_xn_norm_only
     C4_S_CMP_LG_U32      33, R_IMM(0)
     C4_S_CBRANCH_SCC1    .cold_p2_sh_fmac
 .p2_xn_nosh:
     C4_V_FMAC_F32        H8_RES, R_VSRC(H8_BLK), H8_ISG
-.p2_xn_norm:
     C4_V_MUL_F32         H8_XN, R_VSRC(H8_RES), H8_NW
     C4_V_MUL_F32         H8_XN, R_VSRC(H8_XN),  H8_RSQ
+.p2_xn_done:
     C4_S_NOP             2
 
     ; Write 32 lanes (r = lane & 15 < 8) to XOR-swizzled H8_LDS_MRED (ZERO bank conflicts!)
@@ -1093,11 +1078,7 @@ times (256 - 64) db 0
     C4_V_MUL_F32         H8_MR + 0, R_VSRC(H8_MR + 0), H8_XN
     C4_HAZ_DPP
     C4_VOP2_DPP          C4_RED_ADD_F32, H8_MR + 0, H8_MR + 0, H8_MR + 0, DPP_ROW_SHL(8), 0xF, 0xF, 0
-    C4_V_MOV_B32         H8_MR + 1, R_VSRC(H8_MR + 0)
-    C4_HAZ_DPP
-    C4_V_PERMLANE16_SWAP_B32 H8_MR + 1, H8_MR + 0
-    C4_HAZ_DPP
-    C4_V_ADD_F32         H8_MR + 0, R_VSRC(H8_MR + 1), H8_MR + 0
+    C4_RED_PL16          C4_RED_ADD_F32, H8_MR, (H8_MR + 1)
     C4_V_MUL_F32_LIT     H8_MR + 0, 0x3E800000, H8_MR + 0
 
     ; Store 8 contiguous cols of cur[t] (+ optional cur_bf16 + Post-Attn block_out zero + tap_dst)
@@ -1107,7 +1088,7 @@ times (256 - 64) db 0
     C4_S_OR_B32          44, 20, 21
     C4_S_CMP_EQ_U32      44, R_IMM(0)
     C4_S_CBRANCH_SCC1    .skip_cur_bf16
-    C4_V_CVT_PK_BF16_F32 2, R_IMM(0), R_VSRC(H8_MR + 0)
+    C4_CVT_PK_BF16_F32_X 2, R_IMM(0), R_VSRC(H8_MR + 0), 120, 121
     C4_V_LSHLREV_B32     5, R_IMM(1), 3             ; lane * 2
     C4_S_CMP_EQ_U32      50, R_IMM(0)
     C4_S_CBRANCH_SCC1    .cbf_h0
@@ -1206,7 +1187,7 @@ times (256 - 64) db 0
 %rep 4
     PF_V_PK_MUL_F32      (V_R + 2*_k), R_VSRC(V_R + 2*_k), R_VSRC(44), 1
     PF_V_PK_MUL_F32      (V_R + 2*_k), R_VSRC(V_R + 2*_k), R_VSRC(V_W + 2*_k), 3
-    C4_V_CVT_PK_BF16_F32 (V_A + _k), R_VSRC(V_R + 2*_k), R_VSRC(V_R + 2*_k + 1)
+    C4_CVT_PK_BF16_F32_X (V_A + _k), R_VSRC(V_R + 2*_k), R_VSRC(V_R + 2*_k + 1), 120, 121
 %assign _k (_k + 1)
 %endrep
     C4_S_BRANCH          .y_packed_done
@@ -1224,7 +1205,7 @@ times (256 - 64) db 0
     C4_GLOBAL_LOAD_DWORD H8_INJ + 0, 5, 10, 1024, CPOL_SC1
     C4_GLOBAL_LOAD_DWORD H8_INJ + 1, 5, 20, 1024, CPOL_SC1
     C4_GLOBAL_LOAD_DWORD H8_INJ + 2, 5, 22, 1024, CPOL_SC1
-    C4_GLOBAL_LOAD_DWORD H8_INJ + 3, 5, 24, 1024, CPOL_SC1
+    C4_GLOBAL_LOAD_DWORD H8_INJ + 3, 5, 28, 1024, CPOL_SC1
     C4_S_MOV_B64         S_EXEC, 46
     C4_S_BRANCH          .p2_after_inj_ld
 
@@ -1257,6 +1238,11 @@ times (256 - 64) db 0
 .cold_p2_sh_fmac:
     C4_V_FMAC_F32        H8_BLK, 34, H8_SH
     C4_S_BRANCH          .p2_xn_nosh
+
+.p2_xn_norm_only:
+    C4_V_MUL_F32         H8_XN, R_VSRC(H8_RES), H8_RSQ
+    C4_V_MUL_F32         H8_XN, R_VSRC(H8_XN),  H8_NW
+    C4_S_BRANCH          .p2_xn_done
 
 .cold_p2_inj_store:
     C4_S_MOV_B32_LIT     31, 256

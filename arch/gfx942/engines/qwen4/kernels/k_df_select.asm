@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_df_select.asm - CDNA4 (gfx950) DFlash2 CandidateSelector:
+; qwen4/kernels/k_df_select.asm - CDNA3 (gfx942) DFlash2 CandidateSelector:
 ; greedy bigram walk over 7 draft slots on the GPU (1 wave64, 1 dispatch).
 ; Bit-exact port of the gfx1201 SSE2 host walk (qwen4-dflash2/dflash2_main.asm
 ; ".sel_slot"), plus the clamps of the C version (cpu_drafter/dflash2_cpu.c):
@@ -24,39 +24,34 @@
 ;   +0x28 u64 pred_cb   bf16[V][256] (512 B / row)
 ;   +0x30 u64 succ_cb   bf16[V][256]
 ;   +0x38 u32 V
-; Launch: grid_x = 64, block_x = 64 (1 wave64), lds = 124992 (gfx950 has 160 KiB).
+; Launch: grid_x = 64, block_x = 64 (1 wave64), lds = 9920.
 ;
 ; Mapping: lane L = 4c + j: candidate c, SSE2 accumulator lane j. Each lane runs
 ; its own 64-step add chain (d = 4k + j), so the float order is the CPU order.
-; Start-up: every row the walk can touch goes to LDS by global_load_lds_dwordx4
-; (one memory round trip after the ids): succ rows of the 7 x 16 candidates,
-; pred rows of the anchor and of the 6 x 16 candidates of slots 0..5, hp rows 1..7.
-; Per slot: only LDS reads (bf16 -> f32 by ds_read_u16_d16_hi into zeroed VGPRs)
-; and VALU (packed v_pk_mul_f32 for the products: per-element IEEE rounding).
-; Row set (16 rows): DMA instruction m (64 lanes x 16 B) loads rows m and m+8
-; whole (lane L: row m + 8(L >> 5), bytes 16(L & 31)) to LDS M0 + 16 L,
-; M0 = set + 1040 m, so row c starts at set + ROW(c) = set + 1040(c & 7) + 512(c >> 3)
-; (rows c, c+8 share LDS banks: 2-way conflict on the succ reads, no more).
+; Stage one slot at a time. For each m=0..7, lane L loads 16 B from succ row
+; m + 8(L >> 5), column 16(L & 31), and writes 1040 m + 16 L in LDS. This
+; preserves the pairwise row layout: ROW(c) = 1040(c & 7) + 512(c >> 3).
+; Only the selected predecessor is needed; load its 512 B as 8 B per lane.
 ; Ties: max score, lowest c (= first strict '>' of the scan); NaN never wins.
-; If no candidate wins, the token is 0 and pred row 0 is loaded on that path.
+; If no candidate wins, the token is 0, so the next slot reads pred row 0.
 ; ============================================================================
 bits 64
 %include "cdna3_gfx942.inc"
+%define L_P      (8 * 1040)             ; one predecessor row
+%define L_HP     (L_P + 512)            ; transposed hp[4k+j] at 272 j + 4 k
+%define LDSB     (L_HP + 1088)
+
 %ifdef SMP_Q
 %include "c4_extra_gpuloop.inc"
-CDNA4_KERNEL_DESC 256, 96, 124992, 248, 80, 0x80
+CDNA4_KERNEL_DESC 256, 96, LDSB, 248, 80, 0x80
 %else
-CDNA4_KERNEL_DESC 256, 64, 124992, 248, 48, 0x80
+CDNA4_KERNEL_DESC 256, 64, LDSB, 248, 48, 0x80
 %endif
 times (256 - 64) db 0
 
 ; local encoders
 %macro DS_READ_U16_D16_HI 3             ; vdst, addr, offset
     C4_DS 0x5B, %1, %2, 0, 0, %3
-%endmacro
-%macro GLOBAL_LOAD_LDS_DWORDX4 3        ; vaddr, saddr, offset: LDS[M0 + off + 16 lane] = G[saddr + vaddr + off]
-    dd (0xDDF48000 | ((%3) & 0x1FFF))
-    dd ((((%2) & 0x7F) << 16) | ((%1) & 0xFF))
 %endmacro
 %macro V_PK_MUL_F32 3                   ; vdst pair, src0 pair, src1 pair (VGPR indices)
     dd (0xD3B14000 | ((%1) & 0xFF))
@@ -73,27 +68,18 @@ times (256 - 64) db 0
     dd (%2)
 %endmacro
 
-; LDS map
-%define SETB     8320                   ; bytes per 16-row set
-%define L_S      0                      ; succ set of slot e: e * SETB
-%define L_P      (7 * SETB)             ; pred set e: 0 = anchor, e = cands of slot e-1
-%define L_HP     (14 * SETB)            ; hp[e+1][4k+j]: L_HP + 1088 e + 272 j + 4 k (transposed)
-%define L_ID     (L_HP + 7616)          ; top_ids[e][c]: L_ID + e*64 + c*4, vals at +448
-
 ; VGPRs
 %define V_J4     1                      ; 4j
 %define V_J2     2                      ; 2j
 %define V_C4     3                      ; 4c
-%define V_IDS    4                      ; v4..v10: top_ids[e] (start-up)
-%define V_VALS   11                     ; v11..v17
-%define V_T0     18
+%define V_DA     4                      ; v4..v11: one successor row pair per address
+%define V_L8     12                     ; 8 L
+%define V_L16    13                     ; 16 L
 %define V_COL    19                     ; 16 (L & 31)
 %define V_PAIR   20                     ; 32 (L >> 5)
 %define V_T1     27
 %define V_PNOFF  28
-%define V_T2     29
 %define V_T3     30
-%define V_DA     40                     ; v40..v95 (start-up): DMA vaddr of (e, m) at 40 + 8e + m
 %define V_ACC    36
 %define V_TMP    37
 %define V_SC     38
@@ -103,47 +89,17 @@ times (256 - 64) db 0
 %define V_P      168                    ; v168..v231 pred[4k+j]
 %define V_AHP    233                    ; LDS addr hp
 %define V_AS     234                    ; LDS addr succ
-%define V_AID    235                    ; LDS addr ids / vals
 %define V_ID     236
 %define V_VAL    237
 %define V_AP     238
 %define V_ST     239
-%define V_IDN    240
-%define V_VALN   241
 %define V_NINF   242
 %define V_TP     244                    ; v244..v247: 2 pairs of packed products
 
 ; SGPRs: s[4:5] out, s[6:7] anchor_ptr, s[8:9] hp, s[10:11] ids, s[12:13] vals,
 ; s[14:15] pred_cb, s[16:17] succ_cb, s18 V, s20 anchor, s21 e, s[22:23] out cursor,
-; s[24:27] masks, s28 lane, s29 temp, s30 best tok, s33 pred row LDS base,
-; s[34:35] exec save, s38 temp, s19 V-1, s39 1040, s40 -2^99
-
-%macro SET_DMA 3                        ; vaddr base (+m, or same if %1 < 40), saddr pair, LDS set
-%assign %%m 0
-%rep 8
-    C4_S_MOV_B32_LIT     S_M0, (%3) + 1040 * %%m
-    C4_S_NOP             0
-%if (%1) >= V_DA
-    GLOBAL_LOAD_LDS_DWORDX4 (%1) + %%m, %2, 0
-%else
-    GLOBAL_LOAD_LDS_DWORDX4 %1, %2, 0
-%endif
-%assign %%m %%m + 1
-%endrep
-%endmacro
-
-%macro READS 0                          ; hp, succ, id, val of the slot at V_AHP / V_AS / V_AID
-%assign %%k 0
-%rep 64
-%if (%%k & 3) == 0
-    C4_DS_READ_B128      V_HP + %%k, V_AHP, 4 * %%k
-%endif
-    DS_READ_U16_D16_HI   V_S + %%k, V_AS, 8 * %%k
-%assign %%k %%k + 1
-%endrep
-    C4_DS_READ_B32       V_IDN, V_AID, 0
-    C4_DS_READ_B32       V_VALN, V_AID, 448
-%endmacro
+; s[24:27] masks, s28 lane, s30 predecessor, s31 512, s[34:35] exec save,
+; s38 temp, s19 V-1, s39 1040, s40 -2^99
 
     C4_S_LOAD_DWORDX16   4, 0, 0
 %ifdef SMP_Q
@@ -160,92 +116,23 @@ times (256 - 64) db 0
     C4_V_LSHLREV_B32     V_J4, R_IMM(2), V_J4       ; 4j
     C4_V_LSHRREV_B32     V_J2, R_IMM(1), V_J4       ; 2j
     C4_V_AND_B32         V_C4, R_IMM(60), 0         ; 4c
-    C4_V_LSHLREV_B32     V_T0, R_IMM(4), 0          ; 16 L
+    C4_V_LSHLREV_B32     V_L8, R_IMM(3), 0
+    C4_V_LSHLREV_B32     V_L16, R_IMM(4), 0
     C4_V_AND_B32         V_COL, R_IMM(31), 0
     C4_V_LSHLREV_B32     V_COL, R_IMM(4), V_COL     ; 16 (L & 31)
     C4_V_LSHRREV_B32     V_PAIR, R_IMM(5), 0
     C4_V_LSHLREV_B32     V_PAIR, R_IMM(5), V_PAIR   ; 32 (L >> 5)
-    V_ADD_U32_LIT        V_T1, 5120, V_T0
-    V_ADD_U32_LIT        V_T0, 1024, V_T0
-    V_ADD_U32_LIT        V_T2, L_ID, V_C4
-
-    ; ids, vals (lane: [e][c]) -> VGPRs
-%assign _e 0
-%rep 7
-    C4_GLOBAL_LOAD_DWORD V_IDS + _e, V_C4, 10, 64 * _e, 0
-    C4_GLOBAL_LOAD_DWORD V_VALS + _e, V_C4, 12, 64 * _e, 0
-%assign _m 0
-%rep 8
-    C4_GLOBAL_LOAD_DWORD V_DA + 8 * _e + _m, V_PAIR, 10, 64 * _e + 4 * _m, 0
-%assign _m _m + 1
-%endrep
-%assign _e _e + 1
-%endrep
-    ; hp rows 1..7 -> VGPRs (lane L: hp[r][4L .. 4L+3])
-%assign _r 0
-%rep 4
-    C4_GLOBAL_LOAD_DWORDX4 V_HP + 4 * _r, V_T0, 8, 1024 * _r, 0
-%assign _r _r + 1
-%endrep
-%rep 3
-    C4_GLOBAL_LOAD_DWORDX4 V_HP + 4 * _r, V_T1, 8, 1024 * (_r - 4), 0
-%assign _r _r + 1
-%endrep
-
-    ; anchor pred set (all 16 rows = clamp(anchor))
+    C4_V_LSHLREV_B32     V_T3, R_IMM(2), 0
+    V_ADD_U32_LIT        V_T3, L_HP, V_T3
+    V_ADD_U32_LIT        V_AP, L_P, V_J2
     C4_S_WAITCNT_LGKMCNT 0
     C4_S_CMP_LT_U32      20, 18
-    C4_S_CSELECT_B32     24, 20, R_IMM(0)
-    C4_S_LSHL_B32        24, 24, R_IMM(9)
-    C4_V_ADD_U32         V_PNOFF, 24, V_COL
-    SET_DMA              V_PNOFF, 14, L_P
-
-    ; zero the d16_hi targets of pred (low halves stay 0)
-%assign _k 0
-%rep 64
-    C4_V_MOV_B32         V_P + _k, R_IMM(0)
-%assign _k _k + 1
-%endrep
+    C4_S_CSELECT_B32     30, 20, R_IMM(0)
+    C4_S_MOV_B32_LIT     31, 512
     C4_S_MOV_B32_LIT     40, 0xF1000000
     C4_S_SUB_U32         19, 18, R_IMM(1)
     C4_S_MOV_B32_LIT     39, 1040
     C4_V_MOV_B32_LIT     V_NINF, 0xFF800000
-
-    ; ids / vals / DMA ids / hp arrived (the 8 anchor DMA ops may still be in flight)
-    C4_S_WAITCNT_VMCNT   8
-    C4_S_MOV_B32_LIT     24, 512
-    C4_V_LSHLREV_B32     V_T3, R_IMM(2), 0
-    V_ADD_U32_LIT        V_T3, L_HP, V_T3           ; L_HP + 4L
-%assign _r 0
-%rep 7
-%assign _i 0
-%rep 4
-    C4_DS_WRITE_B32      V_T3, V_HP + 4 * _r + _i, 1088 * _r + 272 * _i
-%assign _i _i + 1
-%endrep
-%assign _r _r + 1
-%endrep
-%assign _e 0
-%rep 7
-    C4_DS_WRITE_B32      V_T2, V_IDS + _e, 64 * _e
-    C4_DS_WRITE_B32      V_T2, V_VALS + _e, 448 + 64 * _e
-%assign _m 0
-%rep 8                                          ; min(id, V-1) * 512 + 16 (L & 31)
-    V_MIN_U32            V_DA + 8 * _e + _m, 19, V_DA + 8 * _e + _m
-    C4_V_MAD_U32_U24     V_DA + 8 * _e + _m, R_VSRC(V_DA + 8 * _e + _m), 24, R_VSRC(V_COL)
-%assign _m _m + 1
-%endrep
-%assign _e _e + 1
-%endrep
-    ; succ sets of slots 0..6, pred sets 1..6 (candidates of slots 0..5)
-%assign _e 0
-%rep 7
-    SET_DMA              V_DA + 8 * _e, 16, L_S + SETB * _e
-%if _e < 6
-    SET_DMA              V_DA + 8 * _e, 14, L_P + SETB * (_e + 1)
-%endif
-%assign _e _e + 1
-%endrep
 
     ; out[0] = anchor
     C4_V_MOV_B32         V_ST, 20
@@ -254,7 +141,6 @@ times (256 - 64) db 0
     C4_GLOBAL_STORE_DWORD 0, V_ST, 4, 0, 0
     C4_S_MOV_B64         S_EXEC, 34
 
-    ; slot 0 LDS addresses: AS = ROW(c) + 2j
     C4_S_MOV_B32_LIT     38, 68
     C4_V_MUL_LO_U32      V_AHP, R_VSRC(V_J4), 38    ; 272 j
     V_ADD_U32_LIT        V_AHP, L_HP, V_AHP
@@ -264,30 +150,65 @@ times (256 - 64) db 0
     C4_V_LSHLREV_B32     V_T1, R_IMM(9), V_T1
     C4_V_MAD_U32_U24     V_AS, R_VSRC(V_AS), 39, R_VSRC(V_T1)
     C4_V_ADD_U32         V_AS, R_VSRC(V_J2), V_AS
-    C4_V_MOV_B32         V_AID, R_VSRC(V_T2)
-    C4_S_MOV_B32         21, R_NEG(1)               ; entry: READS(0) via .rd
-    C4_S_MOV_B32_LIT     33, L_P
+    C4_S_MOV_B32         21, R_IMM(0)
     C4_S_ADD_U32         22, 4, R_IMM(4)
     C4_S_ADDC_U32        23, 5, R_IMM(0)
-    C4_S_WAITCNT         0, 0                       ; all DMA in LDS, ds writes done
 %assign _k 0
 %rep 64
-    C4_V_MOV_B32         V_S + _k, R_IMM(0)         ; d16_hi targets of succ
+    C4_V_MOV_B32         V_S + _k, R_IMM(0)
+    C4_V_MOV_B32         V_P + _k, R_IMM(0)
 %assign _k _k + 1
 %endrep
-    C4_HAZ_EXEC_DPP
-    C4_S_BRANCH          .rd
 
 .slot:
+    C4_S_ADD_U32_LIT     8, 8, 1024
+    C4_S_ADDC_U32        9, 9, R_IMM(0)
+    C4_GLOBAL_LOAD_DWORD V_ID, V_C4, 10, 0, 0
+    C4_GLOBAL_LOAD_DWORD V_VAL, V_C4, 12, 0, 0
+%assign _m 0
+%rep 8
+    C4_GLOBAL_LOAD_DWORD V_DA + _m, V_PAIR, 10, 4 * _m, 0
+%assign _m _m + 1
+%endrep
+    C4_S_LSHL_B32        33, 30, R_IMM(9)
+    C4_V_ADD_U32         V_PNOFF, 33, V_L8
+    C4_GLOBAL_LOAD_DWORDX4 V_HP + 32, V_L16, 8, 0, 0
+    C4_GLOBAL_LOAD_DWORDX2 V_HP + 36, V_PNOFF, 14, 0, 0
+    C4_S_WAITCNT_VMCNT   2
+%assign _m 0
+%rep 8
+    V_MIN_U32            V_DA + _m, 19, V_DA + _m
+    C4_V_MAD_U32_U24     V_DA + _m, R_VSRC(V_DA + _m), 31, R_VSRC(V_COL)
+    C4_GLOBAL_LOAD_DWORDX4 V_HP + 4 * _m, V_DA + _m, 16, 0, 0
+%assign _m _m + 1
+%endrep
+    C4_S_WAITCNT_VMCNT   8
+    C4_DS_WRITE_B64      V_L8, V_HP + 36, L_P
+%assign _i 0
+%rep 4
+    C4_DS_WRITE_B32      V_T3, V_HP + 32 + _i, 272 * _i
+%assign _i _i + 1
+%endrep
+    C4_S_WAITCNT_VMCNT   0
+%assign _m 0
+%rep 8
+    C4_DS_WRITE_B128     V_L16, V_HP + 4 * _m, 1040 * _m
+%assign _m _m + 1
+%endrep
     C4_S_WAITCNT_LGKMCNT 0
-    C4_V_MOV_B32         V_ID, R_VSRC(V_IDN)
-    C4_V_MOV_B32         V_VAL, R_VSRC(V_VALN)
-    C4_V_ADD_U32         V_AP, 33, V_J2             ; pred row (set e, row c*) + 2j
 %assign _k 0
 %rep 64
+%if (_k & 3) == 0
+    C4_DS_READ_B128      V_HP + _k, V_AHP, 4 * _k
+%endif
+    DS_READ_U16_D16_HI   V_S + _k, V_AS, 8 * _k
     DS_READ_U16_D16_HI   V_P + _k, V_AP, 8 * _k
 %assign _k _k + 1
 %endrep
+    C4_S_ADD_U32         10, 10, R_IMM(64)
+    C4_S_ADDC_U32        11, 11, R_IMM(0)
+    C4_S_ADD_U32         12, 12, R_IMM(64)
+    C4_S_ADDC_U32        13, 13, R_IMM(0)
     C4_S_WAITCNT_LGKMCNT 0
 
     ; acc = acc + (pred * hp) * succ  (pvec rounded first, no FMA)
@@ -309,21 +230,6 @@ times (256 - 64) db 0
     C4_V_ADD_F32         V_ACC, R_VSRC(V_ACC), _x + 1
 %assign _k _k + 1
 %endrep
-
-    ; prefetch the next slot's hp / succ / id / val (overlaps the reduction);
-    ; the addresses point at slot e+1 (advanced after the previous READS)
-    C4_S_CMP_EQ_U32      21, R_IMM(6)
-    C4_S_CBRANCH_SCC1    .no_rd
-.rd:
-    READS
-    V_ADD_U32_LIT        V_AHP, 1088, V_AHP
-    V_ADD_U32_LIT        V_AS, SETB, V_AS
-    C4_V_ADD_U32         V_AID, R_IMM(64), V_AID
-    C4_S_CMP_EQ_U32      21, R_NEG(1)
-    C4_S_CBRANCH_SCC0    .no_rd
-    C4_S_MOV_B32         21, R_IMM(0)
-    C4_S_BRANCH          .slot
-.no_rd:
 
     ; dot = (a0 + a2) + (a1 + a3); score = dot + val
     C4_HAZ_DPP
@@ -385,8 +291,6 @@ times (256 - 64) db 0
     C4_GLOBAL_STORE_DWORD V_C4, V_ACC, 52, 64, 0
     C4_S_MOV_B64         S_EXEC, 34
     ; Check if any candidate is valid (if not, .nowin)
-    C4_S_MUL_I32_LIT     38, 21, SETB
-    C4_S_ADD_U32_LIT     33, 38, L_P + SETB
     C4_S_AND_B64         26, 26, S_EXEC
     C4_S_CBRANCH_SCC0    .nowin
     ; Philox4x32-10: key=(seed_lo, seed_hi), counter=(P + e, steps, 1, 0) -> u_d in s56
@@ -435,42 +339,21 @@ times (256 - 64) db 0
     C4_S_ADD_U32         68, 68, R_IMM(4)
     C4_S_BRANCH          .smp_scan
 .smp_pick:
-    ; s28 = 4 * c* -> jump into existing pred-set + out store path!
     C4_S_BRANCH          .have_lane
 .greedy_sel:
 %endif
     C4_V_CMP_E64         0x42, 26, R_VSRC(V_KEY), R_VSRC(V_TMP)
-    C4_S_MUL_I32_LIT     38, 21, SETB
-    C4_S_ADD_U32_LIT     33, 38, L_P + SETB         ; next pred set: L_P + (e+1)*SETB
     C4_S_AND_B64         26, 26, 24                 ; scc = some valid lane has the max
     C4_S_CBRANCH_SCC0    .nowin
     S_FF1_I32_B64        28, 26
 %ifdef SMP_Q
 .have_lane:
 %endif
-    C4_S_LSHR_B32        29, 28, R_IMM(2)           ; c*
-    C4_S_LSHR_B32        38, 29, R_IMM(3)
-    C4_S_LSHL_B32        38, 38, R_IMM(9)
-    C4_S_AND_B32         29, 29, R_IMM(7)
-    C4_S_MUL_I32         29, 29, 39
-    C4_S_ADD_U32         33, 33, 29
-    C4_S_ADD_U32         33, 33, 38                 ; + ROW(c*)
-    C4_S_NOP             3
+    C4_HAZ_READLANE
     C4_V_READLANE_B32    30, V_ID, 28
     C4_S_BRANCH          .have
 .nowin:
     C4_S_MOV_B32         30, R_IMM(0)
-    C4_S_CMP_EQ_U32      21, R_IMM(6)
-    C4_S_CBRANCH_SCC1    .have
-    ; pred = 0: row 0 into all 16 rows of pred set e+1, c* = 0
-%assign _m 0
-%rep 8
-    C4_S_ADD_U32_LIT     S_M0, 33, 1040 * _m
-    C4_S_NOP             0
-    GLOBAL_LOAD_LDS_DWORDX4 V_COL, 14, 0
-%assign _m _m + 1
-%endrep
-    C4_S_WAITCNT_VMCNT   0
 .have:
     C4_HAZ_VALU_SGPR
     C4_V_MOV_B32         V_ST, 30

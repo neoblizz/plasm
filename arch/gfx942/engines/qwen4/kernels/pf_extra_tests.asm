@@ -1,7 +1,7 @@
-    C4_V_MFMA_F32_16X16X32_BF16 0, R_VSRC(4), R_VSRC(8), R_VSRC(0)  ;= v_mfma_f32_16x16x32_bf16 v[0:3], v[4:7], v[8:11], v[0:3]
-    C4_V_MFMA_F32_16X16X32_BF16 176, R_VSRC(112), R_VSRC(128), R_VSRC(176) ;= v_mfma_f32_16x16x32_bf16 v[176:179], v[112:115], v[128:131], v[176:179]
+    C4_V_MFMA_F32_16X16X32_BF16 0, R_VSRC(4), R_VSRC(8), R_VSRC(0)  ;! C4_MFMA_F32_16X16X32_BF16_X
+    C4_V_MFMA_F32_16X16X32_BF16 176, R_VSRC(112), R_VSRC(128), R_VSRC(176) ;! C4_MFMA_F32_16X16X32_BF16_X
     C4_V_MFMA_F32_16X16X32_FP8 0, R_VSRC(4), R_VSRC(6), R_VSRC(0)   ;= v_mfma_f32_16x16x32_fp8_fp8 v[0:3], v[4:5], v[6:7], v[0:3]
-    C4_V_CVT_PK_BF16_F32 1, R_VSRC(2), R_VSRC(3)                    ;= v_cvt_pk_bf16_f32 v1, v2, v3
+    C4_V_CVT_PK_BF16_F32 1, R_VSRC(2), R_VSRC(3)                    ;! C4_CVT_PK_BF16_F32_X
     PF_V_MIN_U32 11, 21, 11                                         ;= v_min_u32_e32 v11, s21, v11
     PF_V_PK_FMA_F32 0, R_VSRC(2), R_VSRC(4), R_VSRC(6), 7               ;= v_pk_fma_f32 v[0:1], v[2:3], v[4:5], v[6:7]
     PF_V_PK_FMA_F32 0, R_VSRC(2), R_VSRC(4), R_VSRC(6), 5               ;= v_pk_fma_f32 v[0:1], v[2:3], v[4:5], v[6:7] op_sel_hi:[1,0,1]

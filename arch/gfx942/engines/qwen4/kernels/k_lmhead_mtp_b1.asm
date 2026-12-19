@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_lmhead_mtp_b1.asm - CDNA4 (gfx950) Single-Dispatch Fused
+; qwen4/kernels/k_lmhead_mtp_b1.asm - CDNA3 (gfx942) Single-Dispatch Fused
 ; Coalesced Q4_0 x Q8_1 B=1 Draft LM Head + Atomic-Last Argmax (K = 2048).
 ;
 ; Replaces BOTH k_lmhead_q4_0_b1_r128 (15.2 us) + k_argmax_partials (3.9 us)
@@ -62,7 +62,7 @@ bits 64
 %define V_BI    81              ; running best idx
 %define V_T     82              ; v82..v87: temps
 
-CDNA4_KERNEL_DESC 256, 48, LDS_BYTES, 88, 64, 0x80
+CDNA4_KERNEL_DESC 256, 48, LDS_BYTES, 92, 66, 0x80
 times (256 - 64) db 0
 
 ; LEXMAX va, ia, vb, ib: (va, ia) = better of (a, b) (value desc, index asc)
@@ -252,7 +252,7 @@ times (256 - 64) db 0
     C4_HAZ_DPP
 %assign _i 0
 %rep 4
-    C4_V_PERMLANE32_SWAP_B32 (V_P + _i), (V_P + _i + 4)
+    C4_PERMLANE32_SWAP_X (V_P + _i), (V_P + _i + 4), 88, 89, 64
 %assign _i (_i + 1)
 %endrep
     C4_HAZ_DPP
@@ -262,8 +262,8 @@ times (256 - 64) db 0
 %assign _i (_i + 1)
 %endrep
     C4_HAZ_DPP
-    C4_V_PERMLANE16_SWAP_B32 (V_P + 0), (V_P + 2)
-    C4_V_PERMLANE16_SWAP_B32 (V_P + 1), (V_P + 3)
+    C4_PERMLANE16_SWAP_X (V_P + 0), (V_P + 2), 88, 89, 64
+    C4_PERMLANE16_SWAP_X (V_P + 1), (V_P + 3), 88, 89, 64
     C4_HAZ_DPP
     C4_V_ADD_F32         (V_P + 0), R_VSRC(V_P + 0), (V_P + 2)
     C4_V_ADD_F32         (V_P + 1), R_VSRC(V_P + 1), (V_P + 3)
@@ -310,26 +310,13 @@ times (256 - 64) db 0
     C4_HAZ_DPP
     LEXMAX               V_BV, V_BI, (V_T + 0), (V_T + 1)
 
-    ; Exact k_lmhead_q4_0_b1_r128 permlane16 + permlane32 LEXMAX (both halves!)
-%assign _s 0
+    ; Exact k_lmhead_q4_0_b1_r128 XOR 16 + 32 LEXMAX (both halves!)
+%assign _distance 16
 %rep 2
-    C4_V_MOV_B32         (V_T + 0), R_VSRC(V_BV)
-    C4_V_MOV_B32         (V_T + 1), R_VSRC(V_BV)
-    C4_V_MOV_B32         (V_T + 2), R_VSRC(V_BI)
-    C4_V_MOV_B32         (V_T + 3), R_VSRC(V_BI)
-    C4_HAZ_DPP
-    %if _s == 0
-        C4_V_PERMLANE16_SWAP_B32 (V_T + 0), (V_T + 1)
-        C4_V_PERMLANE16_SWAP_B32 (V_T + 2), (V_T + 3)
-    %else
-        C4_V_PERMLANE32_SWAP_B32 (V_T + 0), (V_T + 1)
-        C4_V_PERMLANE32_SWAP_B32 (V_T + 2), (V_T + 3)
-    %endif
-    C4_HAZ_DPP
-    C4_V_MOV_B32         V_BV, R_VSRC(V_T + 0)
-    C4_V_MOV_B32         V_BI, R_VSRC(V_T + 2)
-    LEXMAX               V_BV, V_BI, (V_T + 1), (V_T + 3)
-%assign _s (_s + 1)
+    C4_XOR_SHUF_X        (V_T + 0), V_BV, _distance, (V_T + 2)
+    C4_XOR_SHUF_X        (V_T + 1), V_BI, _distance, (V_T + 2)
+    LEXMAX               V_BV, V_BI, (V_T + 0), (V_T + 1)
+%assign _distance 32
 %endrep
 
     ; Ensure ALL 4 waves finished reading their LDS weight slices before writing LDS[0..31]!
@@ -429,25 +416,12 @@ times (256 - 64) db 0
     C4_HAZ_DPP
     LEXMAX               V_BV, V_BI, (V_T + 0), (V_T + 1)
 
-%assign _s 0
+%assign _distance 16
 %rep 2
-    C4_V_MOV_B32         (V_T + 0), R_VSRC(V_BV)
-    C4_V_MOV_B32         (V_T + 1), R_VSRC(V_BV)
-    C4_V_MOV_B32         (V_T + 2), R_VSRC(V_BI)
-    C4_V_MOV_B32         (V_T + 3), R_VSRC(V_BI)
-    C4_HAZ_DPP
-    %if _s == 0
-        C4_V_PERMLANE16_SWAP_B32 (V_T + 0), (V_T + 1)
-        C4_V_PERMLANE16_SWAP_B32 (V_T + 2), (V_T + 3)
-    %else
-        C4_V_PERMLANE32_SWAP_B32 (V_T + 0), (V_T + 1)
-        C4_V_PERMLANE32_SWAP_B32 (V_T + 2), (V_T + 3)
-    %endif
-    C4_HAZ_DPP
-    C4_V_MOV_B32         V_BV, R_VSRC(V_T + 0)
-    C4_V_MOV_B32         V_BI, R_VSRC(V_T + 2)
-    LEXMAX               V_BV, V_BI, (V_T + 1), (V_T + 3)
-%assign _s (_s + 1)
+    C4_XOR_SHUF_X        (V_T + 0), V_BV, _distance, (V_T + 2)
+    C4_XOR_SHUF_X        (V_T + 1), V_BI, _distance, (V_T + 2)
+    LEXMAX               V_BV, V_BI, (V_T + 0), (V_T + 1)
+%assign _distance 32
 %endrep
 
     ; Lane 0 writes winning token id -> out_tok[0]!

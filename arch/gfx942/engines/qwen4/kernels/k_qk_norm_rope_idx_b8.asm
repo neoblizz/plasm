@@ -265,6 +265,12 @@ times (256 - 64) db 0
     C4_HAZ_VALU_SGPR
     C4_V_CNDMASK_B32     10, R_VSRC(23), 16
     IDX_BF16R            10
+    C4_V_MOV_B32_LIT     9, 0x43700000
+    C4_V_MIN_F32         10, R_VSRC(9), 10
+    C4_V_MIN_F32         11, R_VSRC(9), 11
+    C4_V_MOV_B32_LIT     9, 0xC3700000
+    C4_V_MAX_F32         10, R_VSRC(9), 10
+    C4_V_MAX_F32         11, R_VSRC(9), 11
     C4_V_CVT_PK_FP8_F32  10, R_VSRC(10), R_VSRC(11), 0
 %endmacro
 

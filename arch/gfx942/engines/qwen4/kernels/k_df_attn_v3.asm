@@ -1,20 +1,14 @@
 ; ============================================================================
-; qwen4/kernels/k_df_attn_v3.asm - CDNA4 (gfx950) Ultra-Fast Hybrid DFlash2 Attn
-; Rev 4:
-;   - Short ring (Lr <= SHORT_LIM = 640): 128-WG 1-Pass Online SCORE4 fast path
-;     (ZERO split-K, ZERO L_Q barrier, ZERO L_V transpose -> 5.19 us @ Lr=154,
-;     7.49 us @ Lr=512, bit-exact 0.00e+00 match to k_df_attn_v2!).
-;   - Long ring (Lr > 640, e.g. 1024..2048): 256-WG XCD-Local 1-Burst K+V
-;     Overlapped MFMA-HiLo (ALL 256 CUs, 8x L2 reduction, 128 VGPRs + 80 KiB LDS
-;     = 2 WGs/CU occupancy!):
-;     * split == 0 loads K_blk/V_blk/k_norm IN PARALLEL with Q + K_ring + V_ring,
-;       norms K_blk[0..b] in parallel across waves 0..b, and runs 4-way
-;       interleaved BATCH4 exact f32 block-key attention (<=2 batches, ZERO DPP
-;       stalls!) 100% hidden behind K_ring + V_ring cold HBM flight!
-;     * Last WG goes STRAIGHT into 1-burst <=16-way CPOL_SC1 merge -> 2x
-;       WAVE64_QUANT_Q8_1 with ZERO block-key tail penalty!
+; qwen4/kernels/k_df_attn_v3.asm - CDNA3 (gfx942) hybrid DFlash2 attention
+;   - Short ring (Lr <= 640): 128 active WGs, one-pass online SCORE4.
+;   - Long ring: 8 or 16 splits per key head and token, MFMA with high and
+;     residual BF16 components. Split 0 also computes the block-key partials.
+;     After the last read of the V transpose, all eight waves synchronize
+;     before reusing that space for their output partials. The block-key
+;     partials live separately until the merge. The last WG merges the
+;     splits and quantizes the result to Q8_1.
 ;
-; Kernarg (64 B — superset of k_df_attn_v2.asm's 56 B + scratch at +0x38):
+; Kernarg (64 B — superset of k_df_attn.asm's 56 B + scratch at +0x38):
 ;   +0x00 u64 att_q8     Q8_1 [8][64] (stride 2560 B)
 ;   +0x08 u64 qkv        f32  [8][2560] (stride 10240 B)
 ;   +0x10 u64 k_ring     bf16 [2048][2][128]
@@ -25,7 +19,7 @@
 ;   +0x34 u32 ring_end
 ;   +0x38 u64 scratch    1.03 MiB (0x108000 B, zeroed once at init, self-resetting)
 ;
-; Launch: block_x = 512 (8 waves), grid_x = MAX_NCH * 16 * 512 (256*512), lds = 81920.
+; Launch: block_x = 512 (8 waves), grid_x = MAX_NCH * 16 * 512 (256*512), lds = 48128.
 ; ============================================================================
 bits 64
 %include "c4_extra_attn.inc"
@@ -36,9 +30,6 @@ bits 64
 
 %macro C4_DS_WRITE_B16 3
     C4_DS 0x1F, 0, %1, %2, 0, %3
-%endmacro
-%macro C4_V_DOT2C_F32_BF16 3
-    C4_VOP2 0x16, %1, %2, %3
 %endmacro
 %macro C4_V_PK_FMA_F32_BC0 4
     dd (0xD3B04000 | ((%1) & 0xFF))
@@ -71,7 +62,7 @@ bits 64
 %define NCH8_LIM    1152                ; 641..1152: nch=8 (128 WGs); >1152: nch=16 (256 WGs)
 %endif
 
-; LDS layout (81,920 B = 80 KiB -> 2 WGs/CU on MI355X 160 KiB LDS!):
+; LDS layout (48,128 B = 47 KiB):
 ;   Short path (Lr <= 640): uses 0..8767 (SL_Q=0, SL_KB=512, SL_PA=4608, SL_ML=8704)
 ;   MFMA path (Lr > 640):
 ;     0 .. 34815       : L_V    [8 waves][16 keys][272 B] (L_KB=0..4095 & L_VB=4096..8191 used BEFORE ring WRITE_LV16!)
@@ -79,10 +70,10 @@ bits 64
 ;     38912 .. 43263   : L_Q    [16 rows: Q_hi/Q_lo][272 B]
 ;     43520 .. 47615   : L_BKO  [8 heads][128 f32] (split==0 block-key partial O)
 ;     47616 .. 47679   : L_BKML [8 heads][2 f32] (split==0 block-key partial m,l)
-;     48128 .. 80895   : L_EO   [8 waves][8 heads][128 f32] (DISJOINT -> ZERO pre-barrier!)
-;     80896 .. 81407   : L_EML  [8 waves][8 heads][2 f32]
-;     81408            : L_LAST (u32 is_last broadcast)
-%define LDS_BYTES   81920
+;     0 .. 32767       : L_EO   [8 waves][8 heads][128 f32] (reuse L_V after WG barrier)
+;     32768 .. 33279   : L_EML  [8 waves][8 heads][2 f32]
+;     33280            : L_LAST (u32 is_last broadcast)
+%define LDS_BYTES   48128
 %define SL_Q        0
 %define SL_KB       512
 %define SL_PA       4608
@@ -95,9 +86,9 @@ bits 64
 %define L_Q_STRIDE  272
 %define L_BKO_BASE  43520
 %define L_BKML      47616
-%define L_EO_BASE   48128
-%define L_EML       80896
-%define L_LAST      81408
+%define L_EO_BASE   0
+%define L_EML       32768
+%define L_LAST      33280
 %define L_KB_BASE   0
 %define L_VB_BASE   4096
 
@@ -108,7 +99,7 @@ bits 64
 %define WS_ML       0x1000
 %define WS_O        0x8000
 
-; ---- Short-path VGPR map (exact k_df_attn_v2.asm map <= 128 VGPRs!) ----
+; ---- Short-path VGPR map (<= 128 VGPRs) ----
 %define SV_KG       3
 %define SV_DG       4
 %define SV_BOFF     5
@@ -184,7 +175,7 @@ CDNA4_KERNEL_DESC 256, 64, LDS_BYTES, NVGPR, NSGPR, 0x80
 times (256 - 64) db 0
 
 ; ============================================================================
-; Short-path macros (SCORE4, exact k_df_attn_v2.asm)
+; Short-path macros (SCORE4)
 ; ============================================================================
 %macro S_UNPACK_TO 2
 %assign %%j 0
@@ -222,14 +213,14 @@ times (256 - 64) db 0
     C4_V_MOV_B32         SV_S + 6, R_IMM(0)
 %assign %%j 0
 %rep 8
-    C4_V_DOT2C_F32_BF16  SV_S + 0, R_VSRC(SV_QH + %%j), (SV_KBUF + 0  + %%j)
-    C4_V_DOT2C_F32_BF16  SV_S + 2, R_VSRC(SV_QH + %%j), (SV_KBUF + 8  + %%j)
-    C4_V_DOT2C_F32_BF16  SV_S + 4, R_VSRC(SV_QH + %%j), (SV_KBUF + 16 + %%j)
-    C4_V_DOT2C_F32_BF16  SV_S + 6, R_VSRC(SV_QH + %%j), (SV_KBUF + 24 + %%j)
-    C4_V_DOT2C_F32_BF16  SV_S + 0, R_VSRC(SV_QL + %%j), (SV_KBUF + 0  + %%j)
-    C4_V_DOT2C_F32_BF16  SV_S + 2, R_VSRC(SV_QL + %%j), (SV_KBUF + 8  + %%j)
-    C4_V_DOT2C_F32_BF16  SV_S + 4, R_VSRC(SV_QL + %%j), (SV_KBUF + 16 + %%j)
-    C4_V_DOT2C_F32_BF16  SV_S + 6, R_VSRC(SV_QL + %%j), (SV_KBUF + 24 + %%j)
+    C4_DOT2C_F32_BF16_X  SV_S + 0, R_VSRC(SV_QH + %%j), (SV_KBUF + 0  + %%j), SV_T1, SV_T2
+    C4_DOT2C_F32_BF16_X  SV_S + 2, R_VSRC(SV_QH + %%j), (SV_KBUF + 8  + %%j), SV_T1, SV_T2
+    C4_DOT2C_F32_BF16_X  SV_S + 4, R_VSRC(SV_QH + %%j), (SV_KBUF + 16 + %%j), SV_T1, SV_T2
+    C4_DOT2C_F32_BF16_X  SV_S + 6, R_VSRC(SV_QH + %%j), (SV_KBUF + 24 + %%j), SV_T1, SV_T2
+    C4_DOT2C_F32_BF16_X  SV_S + 0, R_VSRC(SV_QL + %%j), (SV_KBUF + 0  + %%j), SV_T1, SV_T2
+    C4_DOT2C_F32_BF16_X  SV_S + 2, R_VSRC(SV_QL + %%j), (SV_KBUF + 8  + %%j), SV_T1, SV_T2
+    C4_DOT2C_F32_BF16_X  SV_S + 4, R_VSRC(SV_QL + %%j), (SV_KBUF + 16 + %%j), SV_T1, SV_T2
+    C4_DOT2C_F32_BF16_X  SV_S + 6, R_VSRC(SV_QL + %%j), (SV_KBUF + 24 + %%j), SV_T1, SV_T2
 %assign %%j (%%j + 1)
 %endrep
     C4_HAZ_DOT
@@ -340,18 +331,18 @@ times (256 - 64) db 0
     UNPACK_B4_INPLACE    (V_LD0 + 8)
     C4_S_WAITCNT_LGKMCNT 0
     UNPACK_B4_INPLACE    (V_LD0 + 12)
-    C4_S_MOV_B32_LIT     S_EXEC_HI, 0xFFFFFFFF
+    C4_S_MOV_B32         S_EXEC_HI, R_NEG(1)
     C4_HAZ_VALU_MFMA
 %if %3 == 1
-    C4_V_MFMA_F32_16X16X32_BF16 (V_O + 4 * ((%1) + 0)), R_VSRC(V_AP), R_VSRC(V_LD0 + 0),  R_IMM(0)
-    C4_V_MFMA_F32_16X16X32_BF16 (V_O + 4 * ((%1) + 1)), R_VSRC(V_AP), R_VSRC(V_LD0 + 4),  R_IMM(0)
-    C4_V_MFMA_F32_16X16X32_BF16 (V_O + 4 * ((%1) + 2)), R_VSRC(V_AP), R_VSRC(V_LD0 + 8),  R_IMM(0)
-    C4_V_MFMA_F32_16X16X32_BF16 (V_O + 4 * ((%1) + 3)), R_VSRC(V_AP), R_VSRC(V_LD0 + 12), R_IMM(0)
+    C4_MFMA_F32_16X16X32_BF16_X (V_O + 4 * ((%1) + 0)), R_VSRC(V_AP), R_VSRC(V_LD0 + 0),  R_IMM(0)
+    C4_MFMA_F32_16X16X32_BF16_X (V_O + 4 * ((%1) + 1)), R_VSRC(V_AP), R_VSRC(V_LD0 + 4),  R_IMM(0)
+    C4_MFMA_F32_16X16X32_BF16_X (V_O + 4 * ((%1) + 2)), R_VSRC(V_AP), R_VSRC(V_LD0 + 8),  R_IMM(0)
+    C4_MFMA_F32_16X16X32_BF16_X (V_O + 4 * ((%1) + 3)), R_VSRC(V_AP), R_VSRC(V_LD0 + 12), R_IMM(0)
 %else
-    C4_V_MFMA_F32_16X16X32_BF16 (V_O + 4 * ((%1) + 0)), R_VSRC(V_AP), R_VSRC(V_LD0 + 0),  R_VSRC(V_O + 4 * ((%1) + 0))
-    C4_V_MFMA_F32_16X16X32_BF16 (V_O + 4 * ((%1) + 1)), R_VSRC(V_AP), R_VSRC(V_LD0 + 4),  R_VSRC(V_O + 4 * ((%1) + 1))
-    C4_V_MFMA_F32_16X16X32_BF16 (V_O + 4 * ((%1) + 2)), R_VSRC(V_AP), R_VSRC(V_LD0 + 8),  R_VSRC(V_O + 4 * ((%1) + 2))
-    C4_V_MFMA_F32_16X16X32_BF16 (V_O + 4 * ((%1) + 3)), R_VSRC(V_AP), R_VSRC(V_LD0 + 12), R_VSRC(V_O + 4 * ((%1) + 3))
+    C4_MFMA_F32_16X16X32_BF16_X (V_O + 4 * ((%1) + 0)), R_VSRC(V_AP), R_VSRC(V_LD0 + 0),  R_VSRC(V_O + 4 * ((%1) + 0))
+    C4_MFMA_F32_16X16X32_BF16_X (V_O + 4 * ((%1) + 1)), R_VSRC(V_AP), R_VSRC(V_LD0 + 4),  R_VSRC(V_O + 4 * ((%1) + 1))
+    C4_MFMA_F32_16X16X32_BF16_X (V_O + 4 * ((%1) + 2)), R_VSRC(V_AP), R_VSRC(V_LD0 + 8),  R_VSRC(V_O + 4 * ((%1) + 2))
+    C4_MFMA_F32_16X16X32_BF16_X (V_O + 4 * ((%1) + 3)), R_VSRC(V_AP), R_VSRC(V_LD0 + 12), R_VSRC(V_O + 4 * ((%1) + 3))
 %endif
 %endmacro
 
@@ -399,32 +390,10 @@ times (256 - 64) db 0
 %endrep
 %assign %%j 0
 %rep 4
-    C4_V_MOV_B32         (28 + %%j), R_VSRC(24 + %%j)
+    C4_RED_PL16          C4_RED_ADD_F32, (24 + %%j), (28 + %%j)
+    C4_RED_PL32          C4_RED_ADD_F32, (24 + %%j), (28 + %%j)
 %assign %%j (%%j + 1)
 %endrep
-    C4_HAZ_DPP
-%assign %%j 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 (28 + %%j), (24 + %%j)
-%assign %%j (%%j + 1)
-%endrep
-    C4_HAZ_DPP
-    PF_V_PK_ADD_F32      24, R_VSRC(24), R_VSRC(28), 3
-    PF_V_PK_ADD_F32      26, R_VSRC(26), R_VSRC(30), 3
-%assign %%j 0
-%rep 4
-    C4_V_MOV_B32         (28 + %%j), R_VSRC(24 + %%j)
-%assign %%j (%%j + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%j 0
-%rep 4
-    C4_V_PERMLANE32_SWAP_B32 (28 + %%j), (24 + %%j)
-%assign %%j (%%j + 1)
-%endrep
-    C4_HAZ_DPP
-    PF_V_PK_ADD_F32      24, R_VSRC(24), R_VSRC(28), 3
-    PF_V_PK_ADD_F32      26, R_VSRC(26), R_VSRC(30), 3
 %assign %%j 0
 %rep 4
 %if ((%1) + %%j) > 0
@@ -534,7 +503,7 @@ times (256 - 64) db 0
     C4_S_SUB_U32         51, 51, R_IMM(1)
     C4_S_LSHR_B32        51, 51, 31
     C4_S_ADD_U32         51, 51, R_IMM(15)
-    C4_S_MOV_B32_LIT     52, 0xFFFFFFF0
+    C4_S_MOV_B32         52, R_NEG(16)
     C4_S_AND_B32         51, 51, 52
     C4_S_MUL_I32         26, 18, 51
     C4_S_ADD_U32         27, 26, 51
@@ -592,12 +561,12 @@ times (256 - 64) db 0
     C4_V_MUL_F32         V_Q1, 15, V_Q1
 
     ; Write Q_hi & Q_lo -> L_Q (4x ds_write_b16!)
-    C4_V_CVT_PK_BF16_F32 V_T0, R_VSRC(V_Q0), R_VSRC(V_Q1)
+    C4_CVT_PK_BF16_F32_X V_T0, R_VSRC(V_Q0), R_VSRC(V_Q1), V_T4, V_T5
     C4_V_LSHLREV_B32     V_T2, R_IMM(16), V_T0
     C4_V_AND_B32         V_T3, 36, V_T0
     C4_V_SUB_F32         V_T2, R_VSRC(V_Q0), V_T2
     C4_V_SUB_F32         V_T3, R_VSRC(V_Q1), V_T3
-    C4_V_CVT_PK_BF16_F32 V_T1, R_VSRC(V_T2), R_VSRC(V_T3)
+    C4_CVT_PK_BF16_F32_X V_T1, R_VSRC(V_T2), R_VSRC(V_T3), V_T4, V_T5
 
     C4_S_MOV_B32_LIT     50, L_Q_STRIDE
     C4_S_MUL_I32         51, 22, 50
@@ -742,22 +711,17 @@ times (256 - 64) db 0
 
 .ring_qk_entry:
     C4_S_WAITCNT_VMCNT   4
-    C4_V_MFMA_F32_16X16X32_BF16 V_S0, R_VSRC(V_Q + 0),  R_VSRC(V_LD0 + 0),  R_IMM(0)
-    C4_V_MFMA_F32_16X16X32_BF16 V_S0, R_VSRC(V_Q + 4),  R_VSRC(V_LD0 + 4),  R_VSRC(V_S0)
-    C4_V_MFMA_F32_16X16X32_BF16 V_S0, R_VSRC(V_Q + 8),  R_VSRC(V_LD0 + 8),  R_VSRC(V_S0)
-    C4_V_MFMA_F32_16X16X32_BF16 V_S0, R_VSRC(V_Q + 12), R_VSRC(V_LD0 + 12), R_VSRC(V_S0)
+    C4_MFMA_F32_16X16X32_BF16_X V_S0, R_VSRC(V_Q + 0),  R_VSRC(V_LD0 + 0),  R_IMM(0)
+    C4_MFMA_F32_16X16X32_BF16_X V_S0, R_VSRC(V_Q + 4),  R_VSRC(V_LD0 + 4),  R_VSRC(V_S0)
+    C4_MFMA_F32_16X16X32_BF16_X V_S0, R_VSRC(V_Q + 8),  R_VSRC(V_LD0 + 8),  R_VSRC(V_S0)
+    C4_MFMA_F32_16X16X32_BF16_X V_S0, R_VSRC(V_Q + 12), R_VSRC(V_LD0 + 12), R_VSRC(V_S0)
 
     C4_HAZ_MFMA
-    C4_V_MOV_B32         V_T0, R_VSRC(V_S0 + 0)
-    C4_V_MOV_B32         V_T1, R_VSRC(V_S0 + 1)
-    C4_V_MOV_B32         V_T2, R_VSRC(V_S0 + 2)
-    C4_V_MOV_B32         V_T3, R_VSRC(V_S0 + 3)
-    C4_V_PERMLANE32_SWAP_B32 V_T0, (V_S0 + 0)
-    C4_V_PERMLANE32_SWAP_B32 V_T1, (V_S0 + 1)
-    C4_V_PERMLANE32_SWAP_B32 V_T2, (V_S0 + 2)
-    C4_V_PERMLANE32_SWAP_B32 V_T3, (V_S0 + 3)
-    PF_V_PK_ADD_F32      (V_S0 + 0), R_VSRC(V_T0), R_VSRC(V_S0 + 0), 3
-    PF_V_PK_ADD_F32      (V_S0 + 2), R_VSRC(V_T2), R_VSRC(V_S0 + 2), 3
+%assign _i 0
+%rep 4
+    C4_RED_PL32          C4_RED_ADD_F32, (V_S0 + _i), V_T0
+%assign _i (_i + 1)
+%endrep
 
     C4_S_ADD_U32         50, 26, R_IMM(16)
     C4_S_CMP_LE_U32      50, 27
@@ -887,10 +851,10 @@ times (256 - 64) db 0
     C4_HAZ_VALU_SGPR
 %assign _i 0
 %rep 4
-    C4_V_CVT_PK_BF16_F32 V_T0, R_VSRC(V_S0 + _i), R_IMM(0)
+    C4_CVT_PK_BF16_F32_X V_T0, R_VSRC(V_S0 + _i), R_IMM(0), V_T4, V_T5
     C4_V_LSHLREV_B32     V_T2, R_IMM(16), V_T0
     C4_V_SUB_F32         V_T2, R_VSRC(V_S0 + _i), V_T2
-    C4_V_CVT_PK_BF16_F32 V_T1, R_VSRC(V_T2), R_IMM(0)
+    C4_CVT_PK_BF16_F32_X V_T1, R_VSRC(V_T2), R_IMM(0), V_T4, V_T5
     C4_V_CNDMASK_B32     V_T0, R_VSRC(V_T1), V_T0
     C4_DS_WRITE_B16      V_LP_WR, V_T0, (_i * 32)
 %assign _i (_i + 1)
@@ -898,7 +862,7 @@ times (256 - 64) db 0
     C4_S_WAITCNT_LGKMCNT 0
     C4_S_MOV_B32         S_EXEC_HI, R_IMM(0)
     C4_DS_READ_B128      V_AP, V_LP_RD, 0
-    C4_S_MOV_B32_LIT     S_EXEC_HI, 0xFFFFFFFF
+    C4_S_MOV_B32         S_EXEC_HI, R_NEG(1)
 
     C4_S_WAITCNT_VMCNT   0
     WRITE_LV16           V_LD1
@@ -924,33 +888,25 @@ times (256 - 64) db 0
     C4_S_BRANCH          .ring_next
 
 ; ============================================================================
-; Epilogue Phase 1: Combine O_hi+O_lo -> Disjoint L_EO -> 8-Wave Merge (+bk on split==0!)
+; Epilogue Phase 1: Combine O_hi+O_lo -> Reused L_EO -> 8-Wave Merge (+bk on split==0!)
 ; ============================================================================
 .epilogue_combine:
     C4_HAZ_MFMA
-%assign _g 0
-%rep 8
-%assign _b (V_O + 4 * _g)
-    C4_V_MOV_B32         V_T0, R_VSRC(_b + 0)
-    C4_V_MOV_B32         V_T1, R_VSRC(_b + 1)
-    C4_V_MOV_B32         V_T2, R_VSRC(_b + 2)
-    C4_V_MOV_B32         V_T3, R_VSRC(_b + 3)
-    C4_V_PERMLANE32_SWAP_B32 V_T0, (_b + 0)
-    C4_V_PERMLANE32_SWAP_B32 V_T1, (_b + 1)
-    C4_V_PERMLANE32_SWAP_B32 V_T2, (_b + 2)
-    C4_V_PERMLANE32_SWAP_B32 V_T3, (_b + 3)
-    PF_V_PK_ADD_F32      (_b + 0), R_VSRC(V_T0), R_VSRC(_b + 0), 3
-    PF_V_PK_ADD_F32      (_b + 2), R_VSRC(V_T2), R_VSRC(_b + 2), 3
-%assign _g (_g + 1)
+%assign _i 0
+%rep 32
+    C4_RED_PL32          C4_RED_ADD_F32, (V_O + _i), V_T0
+%assign _i (_i + 1)
 %endrep
+    C4_S_WAITCNT_LGKMCNT 0
+    C4_S_BARRIER
 
     C4_S_LSHL_B32        50, 22, R_IMM(12)
-    C4_S_ADD_U32_LIT     50, 50, L_EO_BASE
+    C4_S_ADD_U32         50, 50, R_IMM(L_EO_BASE)
     C4_V_LSHLREV_B32     V_T0, R_IMM(11), V_G4
     C4_V_LSHL_ADD_U32    V_T0, R_VSRC(V_N16), R_IMM(2), R_VSRC(V_T0)
     C4_V_ADD_U32         V_T0, 50, V_T0
     C4_S_MOV_B64         56, S_EXEC
-    C4_S_MOV_B32_LIT     S_EXEC_LO, 0xFFFFFFFF
+    C4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
     C4_S_MOV_B32         S_EXEC_HI, R_IMM(0)
 %assign _db 0
 %rep 8
@@ -987,7 +943,7 @@ times (256 - 64) db 0
 %assign _w (_w + 1)
 %endrep
     C4_S_LSHL_B32        50, 22, R_IMM(9)
-    C4_S_ADD_U32_LIT     51, 50, L_EO_BASE
+    C4_S_ADD_U32         51, 50, R_IMM(L_EO_BASE)
     C4_V_LSHLREV_B32     VE_T1, R_IMM(2), V_LANE
     C4_V_ADD_U32         VE_T0, 51, VE_T1
 %assign _w 0
@@ -1461,9 +1417,9 @@ times (256 - 64) db 0
     C4_V_MOV_B32         SV_S + 2, R_IMM(0)
 %assign _j 0
 %rep 8
-    C4_V_DOT2C_F32_BF16  SV_S + 0, R_VSRC(SV_QH + _j), (SV_VBUF + 16 + _j)
-    C4_V_DOT2C_F32_BF16  SV_S + 2, R_VSRC(SV_QL + _j), (SV_VBUF + 16 + _j)
-    C4_V_DOT2C_F32_BF16  SV_S + 0, R_VSRC(SV_QH + _j), (SV_VBUF + 24 + _j)
+    C4_DOT2C_F32_BF16_X  SV_S + 0, R_VSRC(SV_QH + _j), (SV_VBUF + 16 + _j), SV_T1, SV_T2
+    C4_DOT2C_F32_BF16_X  SV_S + 2, R_VSRC(SV_QL + _j), (SV_VBUF + 16 + _j), SV_T1, SV_T2
+    C4_DOT2C_F32_BF16_X  SV_S + 0, R_VSRC(SV_QH + _j), (SV_VBUF + 24 + _j), SV_T1, SV_T2
 %assign _j (_j + 1)
 %endrep
     C4_HAZ_DOT
@@ -1516,40 +1472,10 @@ times (256 - 64) db 0
 %endrep
 %assign _j 0
 %rep 17
-    C4_V_MOV_B32         (SV_KBUF + _j), R_VSRC(SV_ACC + _j)
+    C4_RED_PL16          C4_RED_ADD_F32, (SV_ACC + _j), (SV_KBUF + _j)
+    C4_RED_PL32          C4_RED_ADD_F32, (SV_ACC + _j), (SV_KBUF + _j)
 %assign _j (_j + 1)
 %endrep
-    C4_HAZ_DPP
-%assign _j 0
-%rep 17
-    C4_V_PERMLANE16_SWAP_B32 (SV_KBUF + _j), (SV_ACC + _j)
-%assign _j (_j + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _j 0
-%rep 8
-    PF_V_PK_ADD_F32      (SV_ACC + 2 * _j), R_VSRC(SV_ACC + 2 * _j), R_VSRC(SV_KBUF + 2 * _j), 3
-%assign _j (_j + 1)
-%endrep
-    C4_V_ADD_F32         SV_LS, R_VSRC(SV_KBUF + 16), SV_LS
-%assign _j 0
-%rep 17
-    C4_V_MOV_B32         (SV_KBUF + _j), R_VSRC(SV_ACC + _j)
-%assign _j (_j + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _j 0
-%rep 17
-    C4_V_PERMLANE32_SWAP_B32 (SV_KBUF + _j), (SV_ACC + _j)
-%assign _j (_j + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _j 0
-%rep 8
-    PF_V_PK_ADD_F32      (SV_ACC + 2 * _j), R_VSRC(SV_ACC + 2 * _j), R_VSRC(SV_KBUF + 2 * _j), 3
-%assign _j (_j + 1)
-%endrep
-    C4_V_ADD_F32         SV_LS, R_VSRC(SV_KBUF + 16), SV_LS
 
     C4_V_CMP_GT_U32      R_IMM(8), 1
     C4_S_AND_SAVEEXEC_B64 40, S_VCC

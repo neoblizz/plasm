@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_sample_bv_v2.asm - CDNA4 (gfx950) 4-Wave/WG Fast GPU Sampling
+; qwen4/kernels/k_sample_bv_v2.asm - CDNA3 (gfx942) 4-Wave/WG Fast GPU Sampling
 ; + Exact Lossless Block Verification (Sun et al., ICLR 2025, Algorithm 2).
 ;
 ; Exact 96-byte drop-in kernarg replacement for k_sample_bv.bin:
@@ -108,30 +108,12 @@ times (256 - 64) db 0
     %elif %5 == 8
         C4_HAZ_DPP
         C4_V_MOV_B32_DPP %2, %1, DPP_ROW_ROR(8)
-    %elif %5 == 16
-        C4_V_MOV_B32     %2, R_VSRC(%1)
-        C4_V_MOV_B32     %3, R_VSRC(%1)
-        C4_HAZ_DPP
-        C4_V_PERMLANE16_SWAP_B32 %2, %3
-        C4_HAZ_DPP
-        C4_V_MIN_U32     %4, R_VSRC(%2), %3
-        C4_V_MAX_U32     %3, R_VSRC(%2), %3
-        C4_V_CNDMASK_B32_E64 %1, R_VSRC(%3), R_VSRC(%4), 36
-    %elif %5 == 32
-        C4_V_MOV_B32     %2, R_VSRC(%1)
-        C4_V_MOV_B32     %3, R_VSRC(%1)
-        C4_HAZ_DPP
-        C4_V_PERMLANE32_SWAP_B32 %2, %3
-        C4_HAZ_DPP
-        C4_V_MIN_U32     %4, R_VSRC(%2), %3
-        C4_V_MAX_U32     %3, R_VSRC(%2), %3
-        C4_V_CNDMASK_B32_E64 %1, R_VSRC(%3), R_VSRC(%4), 36
+    %else
+        C4_XOR_SHUF_X    %2, %1, %5, %3
     %endif
-    %if %5 < 16
-        C4_V_MIN_U32     %3, R_VSRC(%1), %2
-        C4_V_MAX_U32     %4, R_VSRC(%1), %2
-        C4_V_CNDMASK_B32_E64 %1, R_VSRC(%4), R_VSRC(%3), 36
-    %endif
+    C4_V_MIN_U32         %3, R_VSRC(%1), %2
+    C4_V_MAX_U32         %4, R_VSRC(%1), %2
+    C4_V_CNDMASK_B32_E64 %1, R_VSRC(%4), R_VSRC(%3), 36
 %endmacro
 
 %macro BITONIC_KEY64 4
@@ -178,32 +160,9 @@ times (256 - 64) db 0
         C4_HAZ_DPP
         C4_V_MOV_B32_DPP %3, %1, DPP_ROW_ROR(8)
         C4_V_MOV_B32_DPP %4, %2, DPP_ROW_ROR(8)
-    %elif %7 == 16
-        C4_V_MOV_B32     %3, R_VSRC(%1)
-        C4_V_MOV_B32     %5, R_VSRC(%1)
-        C4_V_MOV_B32     %4, R_VSRC(%2)
-        C4_V_MOV_B32     %6, R_VSRC(%2)
-        C4_S_MOV_B32_LIT 42, 0xFFFF0000
-        C4_S_MOV_B32_LIT 43, 0xFFFF0000
-        C4_HAZ_DPP
-        C4_V_PERMLANE16_SWAP_B32 %3, %5
-        C4_V_PERMLANE16_SWAP_B32 %4, %6
-        C4_HAZ_DPP
-        C4_V_CNDMASK_B32_E64 %3, R_VSRC(%5), R_VSRC(%3), 42
-        C4_V_CNDMASK_B32_E64 %4, R_VSRC(%6), R_VSRC(%4), 42
-    %elif %7 == 32
-        C4_V_MOV_B32     %3, R_VSRC(%1)
-        C4_V_MOV_B32     %5, R_VSRC(%1)
-        C4_V_MOV_B32     %4, R_VSRC(%2)
-        C4_V_MOV_B32     %6, R_VSRC(%2)
-        C4_S_MOV_B32     42, R_IMM(0)
-        C4_S_MOV_B32     43, R_NEG(1)
-        C4_HAZ_DPP
-        C4_V_PERMLANE32_SWAP_B32 %3, %5
-        C4_V_PERMLANE32_SWAP_B32 %4, %6
-        C4_HAZ_DPP
-        C4_V_CNDMASK_B32_E64 %3, R_VSRC(%5), R_VSRC(%3), 42
-        C4_V_CNDMASK_B32_E64 %4, R_VSRC(%6), R_VSRC(%4), 42
+    %else
+        C4_XOR_SHUF_X    %3, %1, %7, %5
+        C4_XOR_SHUF_X    %4, %2, %7, %6
     %endif
     C4_V_CMP_E64         C4_OP_CMP_GT_U32, 36, R_VSRC(%3), R_VSRC(%1)
     C4_V_CMP_E64         C4_OP_CMP_EQ_U32, 38, R_VSRC(%3), R_VSRC(%1)

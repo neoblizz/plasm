@@ -1,7 +1,15 @@
 ; c4_extra_idx_tests.asm - encoder tests for c4_extra_idx.inc (toolchain/verify/cdna4_verify.py)
-C4_V_MFMA_F32_16X16X128_FP8 40, 8, 16, R_IMM(0)              ;= v_mfma_f32_16x16x128_f8f6f4 v[40:43], v[8:15], v[16:23], 0
-C4_V_MFMA_F32_16X16X128_FP8 4, 24, 32, R_VSRC(4)             ;= v_mfma_f32_16x16x128_f8f6f4 v[4:7], v[24:31], v[32:39], v[4:7]
+C4_V_MFMA_F32_16X16X128_FP8 40, 8, 16, R_IMM(0)              ;! C4_MFMA_F32_16X16X128_FP8_X
+C4_V_MFMA_F32_16X16X128_FP8 4, 24, 32, R_VSRC(4)             ;! C4_MFMA_F32_16X16X128_FP8_X
 C4_V_CVT_PK_FP8_F32 5, R_VSRC(2), R_VSRC(3), 0               ;= v_cvt_pk_fp8_f32 v5, v2, v3
+C4_IDX_PACK_FNUZ 10, 11, 9                                  ;= v_mov_b32_e32 v9, 0x43700000
+                                                            ;= v_min_f32_e32 v10, v9, v10
+                                                            ;= v_min_f32_e32 v11, v9, v11
+                                                            ;= v_mov_b32_e32 v9, 0xc3700000
+                                                            ;= v_max_f32_e32 v10, v9, v10
+                                                            ;= v_max_f32_e32 v11, v9, v11
+                                                            ;= v_cvt_pk_fp8_f32 v10, v10, v11
+C4_IDX_PACK_FNUZ 10, 11, 10                                 ;! C4_IDX_PACK_FNUZ needs two distinct
 C4_V_FRACT_F32 7, R_VSRC(9)                                  ;= v_fract_f32 v7, v9
 C4_GLOBAL_STORE_BYTE 3, 4, 6, 64, 0                          ;= global_store_byte v3, v4, s[6:7] offset:64
 C4_DS_ADD_U32 2, 3, 1024                                     ;= ds_add_u32 v2, v3 offset:1024

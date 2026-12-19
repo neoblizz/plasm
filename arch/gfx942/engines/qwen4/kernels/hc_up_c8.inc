@@ -83,12 +83,11 @@
 %rep 4
 %assign %%j 0
 %rep 4
-    C4_V_DOT2C_F32_BF16  (H8_I + %%j), R_VSRC(H8_WB + 4*%%j + %%k), (H8_XB + 16*%1 + 4*%%j + %%k)
+    C4_DOT2C_F32_BF16_X  (H8_I + %%j), R_VSRC(H8_WB + 4*%%j + %%k), (H8_XB + 16*%1 + 4*%%j + %%k), H8_M, H8_M + 1
 %assign %%j (%%j + 1)
 %endrep
 %assign %%k (%%k + 1)
 %endrep
-    C4_HAZ_DOT
     C4_V_ADD_F32         H8_I + 0, R_VSRC(H8_I + 0), H8_I + 1
     C4_V_ADD_F32         H8_I + 2, R_VSRC(H8_I + 2), H8_I + 3
     C4_V_ADD_F32         (H8_G + %1), R_VSRC(H8_I + 0), H8_I + 2
@@ -116,7 +115,7 @@
     C4_HAZ_TRANS
     C4_V_MUL_F32         8, R_VSRC(8), 9
 %ifdef H8_BF16
-    C4_V_CVT_PK_BF16_F32 8, R_VSRC(8), R_VSRC(8)
+    C4_CVT_PK_BF16_F32_X 8, R_VSRC(8), R_VSRC(8), 9, 7
     C4_DS_WRITE_B16      H8_LOA, 8, H8_LDS_LOB + 512*%1
 %else
     C4_V_AND_B32         9, 38, 8
@@ -415,7 +414,7 @@
     C4_HAZ_TRANS
 %assign _t 0
 %rep 4
-    C4_V_MOV_B32         (H8_B2 + _t), R_VSRC(H8_G + _t)
+    C4_DS_SWIZZLE_B32    (H8_B2 + _t), (H8_G + _t), C4_SWIZZLE_XOR(16)
 %assign _t (_t + 1)
 %endrep
     C4_HAZ_DPP
@@ -424,11 +423,7 @@
     C4_VOP1_DPP          0x01, (H8_T1 + _t), (H8_G + _t), DPP_ROW_SHL(8), 0xF, 0xF, 0
 %assign _t (_t + 1)
 %endrep
-%assign _t 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 (H8_G + _t), (H8_B2 + _t)
-%assign _t (_t + 1)
-%endrep
+    C4_S_WAITCNT_LGKMCNT 0
     C4_HAZ_DPP
 %assign _t 0
 %rep 4

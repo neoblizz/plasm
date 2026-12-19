@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_q4_0_b4_fast.asm - CDNA4 (gfx950) B=4 Q4_0 x Q8_1 GEMV,
+; qwen4/kernels/k_gemv_q4_0_b4_fast.asm - CDNA3 (gfx942) B=4 Q4_0 x Q8_1 GEMV,
 ; K = 2048 or 4096 (perf pass: 4 virtual rows per wave64, reduce-scatter).
 ;
 ; A "virtual row" (vrow) is 2048 elements = one 1152-byte Q4_0 segment; row r,
@@ -8,7 +8,7 @@
 ;   - lane = Q4_0 block within the vrow; all loads (4 vrows + x) issued at once
 ;   - x for vrow k is set X[k & 1]: K = 2048: X1 = copy of X0;
 ;     K = 4096: X0 = x half 0, X1 = x half 1 (vrow parity = half)
-;   - 16 partials P[tok*4 + k] -> reduce-scatter (permlane32/16 swaps, bank-
+;   - 16 partials P[tok*4 + k] -> reduce-scatter (XOR 32/16 shuffles, bank-
 ;     masked DPP row_ror 8/4, quad allreduce): lane L holds vrow (L >> 2) & 3
 ;     of token L >> 4. K = 4096: odd quads add the even quad (vrow pair = row).
 ;   - x is read once per 4 vrows (was once per row): 4x less L2 traffic.
@@ -23,6 +23,7 @@
 ; ============================================================================
 bits 64
 %include "cdna3_gfx942.inc"
+%include "reduce_scatter.inc"
 
 CDNA4_KERNEL_DESC 256, 48, 0, 128, 40, 0x80
 times (256 - 64) db 0
@@ -190,30 +191,9 @@ times (256 - 64) db 0
 %endrep
 
     ; --- reduce-scatter over 64 lanes ---
-    C4_HAZ_DPP
-%assign _i 0
-%rep 8
-    C4_V_PERMLANE32_SWAP_B32 (V_P + _i), (V_P + _i + 8)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 8
-    C4_V_ADD_F32         (V_P + _i), R_VSRC(V_P + _i), (V_P + _i + 8)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 (V_P + _i), (V_P + _i + 4)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 4
-    C4_V_ADD_F32         (V_P + _i), R_VSRC(V_P + _i), (V_P + _i + 4)
-%assign _i (_i + 1)
-%endrep
+    ; The unpacked weights are dead after the last dot, before any refill into V_QS.
+    QWEN_RS_ADD_F32      32, V_P, 8, 0, V_QS
+    QWEN_RS_ADD_F32      16, V_P, 4, 0, V_QS
     C4_HAZ_DPP
     C4_VOP2_DPP          C4_RED_ADD_F32, V_P + 0, V_P + 0, V_P + 0, DPP_ROW_ROR(8), 0xF, 0x3, 0
     C4_VOP2_DPP          C4_RED_ADD_F32, V_P + 1, V_P + 1, V_P + 1, DPP_ROW_ROR(8), 0xF, 0x3, 0

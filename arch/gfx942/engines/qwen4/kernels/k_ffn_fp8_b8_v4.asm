@@ -1,9 +1,9 @@
 ; ============================================================================
-; qwen4/kernels/k_ffn_fp8_b8_v4.asm - CDNA4 (gfx950) Ultra-Low-Latency 1-Dispatch
+; qwen4/kernels/k_ffn_fp8_b8_v4.asm - CDNA3 (gfx942) Ultra-Low-Latency 1-Dispatch
 ; 256-WG Mega-Fused True-B8 FP8 MoE + Shared-Expert FFN (B = 8, U <= 64).
 ;
 ; Drop-in replacement for k_ffn_fp8_b8_v3.asm (IDENTICAL 160 B kernarg ABI,
-; 240 KiB scratch, bar_ctr offsets strictly inside +0xA00..+0xE84, <= 20 KiB).
+; 240 KiB scratch, bar_ctr offsets strictly inside +0xA00..+0xE84).
 ;
 ; Architecture (v4 - Verified Optimal Upgrade over v3):
 ;   1. 100% ZERO-QUANT STAGE 4 FOR ALL U = 1..64 (FP8_QH4_INTERLEAVED DELETED!):
@@ -28,7 +28,7 @@
 ;      fixes v3's latent softmax bug, ~1e-6 exact vs float64 reference!).
 ;   5. Ultra-fast v3 Zero-Atomic Stage 4 MOE_DN + Fused/Separate SHDN epilogue preserved!
 ;
-; Resource budget: block_x = 512, grid_x = 256 * 512, NVGPR = 128, NSGPR = 88,
+; Resource budget: block_x = 512, grid_x = 256 * 512, NVGPR = 132, NSGPR = 88,
 ;                  LDS = 43008 B (2 WGs/CU on MI355X).
 ; ============================================================================
 bits 64
@@ -377,8 +377,8 @@ bits 64
     C4_DS_READ_B128      120, 15, LDS_HS
     C4_DS_READ_B32       7,   16, LDS_TW
     C4_S_WAITCNT_LGKMCNT 0
-    C4_V_MFMA_F32_16X16X128_FP8 112, (%1),       96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, ((%1) + 8), 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, (%1),       96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, ((%1) + 8), 104, R_IMM(0)
     C4_V_CMP_EQ_U32      R_IMM(1), 13
     C4_HAZ_VALU_SGPR
     C4_V_CNDMASK_B32     7, R_IMM(0), 7
@@ -400,8 +400,8 @@ bits 64
 %assign _i (_i + 1)
 %endrep
     C4_S_WAITCNT_LGKMCNT 0
-    C4_V_MFMA_F32_16X16X128_FP8 112, ((%1) + 16), 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, ((%1) + 24), 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, ((%1) + 16), 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, ((%1) + 24), 104, R_IMM(0)
     C4_HAZ_MFMA_F8
 %assign _i 0
 %rep 4
@@ -412,13 +412,15 @@ bits 64
 %%done:
 %endmacro
 
-CDNA4_KERNEL_DESC 256, 160, LDS_BYTES, 128, 88, 0x80
+CDNA4_KERNEL_DESC 256, 160, LDS_BYTES, 132, 88, 0x80
 times (256 - 64) db 0
 
 ; ============================================================================
 ; PROLOGUE: s3 = wave_id, s[20:21] = scratch, s[22:23] = bar_ctr,
 ;           s24 = launch_id (preserved into s85 permanently!),
-;           s27 = swiz_gid = ((tgid & 31) << 3) | (tgid >> 5)
+; MI300X SPX dispatches physical WG w to XCC w & 7. Keep w in s27 and
+; map s2 to the XCC-major logical tgid used by every stage below. The
+; counter reset and all eight SC0 atomics for a block must share an XCC.
 ; ============================================================================
     C4_S_LOAD_DWORDX4    20, 0, 0x78                ; s[20:21]=scratch, s[22:23]=bar_ctr
     C4_S_LOAD_DWORDX4    8, 0, 0x18                 ; s[8:9]=x, s[10:11]=W_rtr
@@ -427,10 +429,11 @@ times (256 - 64) db 0
     C4_V_LSHRREV_B32     1, R_IMM(6), 0
     C4_HAZ_READLANE
     C4_V_READFIRSTLANE_B32 3, R_VSRC(1)             ; s3 = wave_id (0..7)
-    C4_S_AND_B32         27, 2, R_IMM(31)
-    C4_S_LSHL_B32        27, 27, R_IMM(3)
-    C4_S_LSHR_B32        28, 2, R_IMM(5)
-    C4_S_OR_B32          27, 27, 28                 ; s27 = swiz_gid (0..255)
+    C4_S_MOV_B32         27, 2
+    C4_S_AND_B32         28, 2, R_IMM(7)
+    C4_S_LSHL_B32        28, 28, R_IMM(5)
+    C4_S_LSHR_B32        2, 2, R_IMM(3)
+    C4_S_OR_B32          2, 2, 28
     C4_S_WAITCNT_LGKMCNT 0
     C4_S_MOV_B64         82, 20                     ; s[82:83] = permanent scratch!
     C4_S_MOV_B32_LIT     28, BAR_L2_GLOB
@@ -550,10 +553,10 @@ times (256 - 64) db 0
 %rep 2
 %assign _xf (48 + 8 * _st)
 %assign _xb (80 + 4 * _st)
-    C4_V_CVT_PK_BF16_F32 (_xb + 0), R_VSRC(_xf + 0), R_VSRC(_xf + 1)
-    C4_V_CVT_PK_BF16_F32 (_xb + 1), R_VSRC(_xf + 2), R_VSRC(_xf + 3)
-    C4_V_CVT_PK_BF16_F32 (_xb + 2), R_VSRC(_xf + 4), R_VSRC(_xf + 5)
-    C4_V_CVT_PK_BF16_F32 (_xb + 3), R_VSRC(_xf + 6), R_VSRC(_xf + 7)
+    C4_CVT_PK_BF16_F32_X (_xb + 0), R_VSRC(_xf + 0), R_VSRC(_xf + 1), 128, 129
+    C4_CVT_PK_BF16_F32_X (_xb + 1), R_VSRC(_xf + 2), R_VSRC(_xf + 3), 128, 129
+    C4_CVT_PK_BF16_F32_X (_xb + 2), R_VSRC(_xf + 4), R_VSRC(_xf + 5), 128, 129
+    C4_CVT_PK_BF16_F32_X (_xb + 3), R_VSRC(_xf + 6), R_VSRC(_xf + 7), 128, 129
 %assign _st (_st + 1)
 %endrep
     C4_V_MOV_B32         8,  R_IMM(0)
@@ -564,9 +567,9 @@ times (256 - 64) db 0
     C4_DS_READ_B128      64, 15, 0
     C4_DS_READ_B128      68, 15, 64
     C4_S_WAITCNT_LGKMCNT 1
-    C4_V_MFMA_F32_16X16X32_BF16 8, R_VSRC(64), R_VSRC(80), R_VSRC(8)
+    C4_MFMA_F32_16X16X32_BF16_X 8, R_VSRC(64), R_VSRC(80), R_VSRC(8)
     C4_S_WAITCNT_LGKMCNT 0
-    C4_V_MFMA_F32_16X16X32_BF16 8, R_VSRC(68), R_VSRC(84), R_VSRC(8)
+    C4_MFMA_F32_16X16X32_BF16_X 8, R_VSRC(68), R_VSRC(84), R_VSRC(8)
     PF_HAZ_MFMA
     C4_S_BARRIER
     C4_V_LSHLREV_B32     14, R_IMM(4), 1
@@ -739,10 +742,10 @@ times (256 - 64) db 0
 %rep 4
 %assign _xf (48 + 8 * _st)
 %assign _xb (80 + 4 * _st)
-    C4_V_CVT_PK_BF16_F32 (_xb + 0), R_VSRC(_xf + 0), R_VSRC(_xf + 1)
-    C4_V_CVT_PK_BF16_F32 (_xb + 1), R_VSRC(_xf + 2), R_VSRC(_xf + 3)
-    C4_V_CVT_PK_BF16_F32 (_xb + 2), R_VSRC(_xf + 4), R_VSRC(_xf + 5)
-    C4_V_CVT_PK_BF16_F32 (_xb + 3), R_VSRC(_xf + 6), R_VSRC(_xf + 7)
+    C4_CVT_PK_BF16_F32_X (_xb + 0), R_VSRC(_xf + 0), R_VSRC(_xf + 1), 128, 129
+    C4_CVT_PK_BF16_F32_X (_xb + 1), R_VSRC(_xf + 2), R_VSRC(_xf + 3), 128, 129
+    C4_CVT_PK_BF16_F32_X (_xb + 2), R_VSRC(_xf + 4), R_VSRC(_xf + 5), 128, 129
+    C4_CVT_PK_BF16_F32_X (_xb + 3), R_VSRC(_xf + 6), R_VSRC(_xf + 7), 128, 129
 %assign _st (_st + 1)
 %endrep
     C4_V_MOV_B32         8,  R_IMM(0)
@@ -753,15 +756,15 @@ times (256 - 64) db 0
     C4_DS_READ_B128      64, 15, 0
     C4_DS_READ_B128      68, 15, 64
     C4_S_WAITCNT_LGKMCNT 1
-    C4_V_MFMA_F32_16X16X32_BF16 8, R_VSRC(64), R_VSRC(80), R_VSRC(8)
+    C4_MFMA_F32_16X16X32_BF16_X 8, R_VSRC(64), R_VSRC(80), R_VSRC(8)
     C4_DS_READ_B128      64, 15, 128
     C4_S_WAITCNT_LGKMCNT 1
-    C4_V_MFMA_F32_16X16X32_BF16 8, R_VSRC(68), R_VSRC(84), R_VSRC(8)
+    C4_MFMA_F32_16X16X32_BF16_X 8, R_VSRC(68), R_VSRC(84), R_VSRC(8)
     C4_DS_READ_B128      68, 15, 192
     C4_S_WAITCNT_LGKMCNT 1
-    C4_V_MFMA_F32_16X16X32_BF16 8, R_VSRC(64), R_VSRC(88), R_VSRC(8)
+    C4_MFMA_F32_16X16X32_BF16_X 8, R_VSRC(64), R_VSRC(88), R_VSRC(8)
     C4_S_WAITCNT_LGKMCNT 0
-    C4_V_MFMA_F32_16X16X32_BF16 8, R_VSRC(68), R_VSRC(92), R_VSRC(8)
+    C4_MFMA_F32_16X16X32_BF16_X 8, R_VSRC(68), R_VSRC(92), R_VSRC(8)
     PF_HAZ_MFMA
 
     C4_S_BARRIER
@@ -1309,7 +1312,7 @@ times (256 - 64) db 0
     C4_V_MUL_F32         33, R_VSRC(33), 41
     C4_V_MUL_F32         32, R_VSRC(32), 36
     C4_V_MUL_F32         33, R_VSRC(33), 37
-    C4_V_CVT_PK_BF16_F32 42, R_VSRC(32), R_VSRC(33)
+    C4_CVT_PK_BF16_F32_X 42, R_VSRC(32), R_VSRC(33), 128, 129
     C4_GLOBAL_STORE_DWORD 17, 42, 16, 0, CPOL_SC1
     C4_S_WAITCNT_VMCNT   0
 .s1_sha_join:
@@ -1552,10 +1555,10 @@ times (256 - 64) db 0
 %else
     C4_S_WAITCNT         0, 0
 %endif
-    C4_V_MFMA_F32_16X16X128_FP8 112, (_wg + 0), 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, (_wu + 0), 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 120, (_wg + 8), 104, R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 124, (_wu + 8), 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, (_wg + 0), 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, (_wu + 0), 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 120, (_wg + 8), 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 124, (_wu + 8), 104, R_IMM(0)
     C4_V_MUL_F32         24, (32 + _b0), (16 + (_b0 & 7))
     C4_V_MUL_F32         25, (48 + _b0), (16 + (_b0 & 7))
     C4_V_MUL_F32         26, (32 + _b1), (16 + (_b1 & 7))
@@ -1665,10 +1668,10 @@ times (256 - 64) db 0
 %else
     C4_S_WAITCNT         0, 0
 %endif
-    C4_V_MFMA_F32_16X16X128_FP8 112, (_wg + 0), 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, (_wu + 0), 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 120, (_wg + 8), 104, R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 124, (_wu + 8), 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, (_wg + 0), 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, (_wu + 0), 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 120, (_wg + 8), 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 124, (_wu + 8), 104, R_IMM(0)
     C4_V_MUL_F32         24, (32 + _b0), (16 + _b0)
     C4_V_MUL_F32         25, (40 + _b0), (16 + _b0)
     C4_V_MUL_F32         26, (32 + _b1), (16 + _b1)
@@ -1810,9 +1813,9 @@ times (256 - 64) db 0
     C4_S_MOV_B32_LIT     66, 0xFFFF0000
     C4_S_MOV_B32_LIT     67, 0x7FFFFFFF
     C4_S_MOV_B32_LIT     68, 0x2B8CBCCC             ; 1e-10
-    C4_S_MOV_B32_LIT     69, 0x3B124925             ; 1/448
-    C4_S_MOV_B32_LIT     70, 0x43E00000             ; 448.0
-    C4_S_MOV_B32_LIT     71, 0xC3E00000             ; -448.0
+    C4_S_MOV_B32_LIT     69, 0x3B888889             ; 1/240
+    C4_S_MOV_B32_LIT     70, 0x43700000             ; 240.0
+    C4_S_MOV_B32_LIT     71, 0xC3700000             ; -240.0
     C4_S_LSHL_B32        44, 32, R_IMM(8)           ; blk * 256 (BF16)
     C4_S_LSHL_B32        45, 32, R_IMM(7)           ; blk * 128 (FP8)
     C4_S_LSHL_B32        46, 32, R_IMM(2)           ; blk * 4   (scale)
@@ -1973,9 +1976,9 @@ times (256 - 64) db 0
     C4_DS_READ_B32       23, 22, (LDS_P1_AMAX + 192)
     C4_DS_READ_B32       25, 22, (LDS_P1_AMAX + 224)
     C4_S_MOV_B32_LIT     68, 0x2B8CBCCC
-    C4_S_MOV_B32_LIT     69, 0x3B124925
-    C4_S_MOV_B32_LIT     70, 0x43E00000
-    C4_S_MOV_B32_LIT     71, 0xC3E00000
+    C4_S_MOV_B32_LIT     69, 0x3B888889
+    C4_S_MOV_B32_LIT     70, 0x43700000
+    C4_S_MOV_B32_LIT     71, 0xC3700000
     C4_S_WAITCNT_LGKMCNT 0
     C4_V_MAX3_F32        16, R_VSRC(16), R_VSRC(17), R_VSRC(18)
     C4_V_MAX3_F32        19, R_VSRC(19), R_VSRC(20), R_VSRC(21)
@@ -2251,8 +2254,8 @@ times (256 - 64) db 0
     C4_V_MOV_B32         19, R_IMM(0)
     C4_S_WAITCNT_VMCNT   0
     C4_V_MOV_B32         48, R_VSRC(80)
-    C4_V_MFMA_F32_16X16X32_BF16 16, R_VSRC(64), R_VSRC(72), R_VSRC(16)
-    C4_V_MFMA_F32_16X16X32_BF16 16, R_VSRC(68), R_VSRC(76), R_VSRC(16)
+    C4_MFMA_F32_16X16X32_BF16_X 16, R_VSRC(64), R_VSRC(72), R_VSRC(16)
+    C4_MFMA_F32_16X16X32_BF16_X 16, R_VSRC(68), R_VSRC(76), R_VSRC(16)
     PF_HAZ_MFMA
     C4_S_BRANCH          .p2_shdn_acc
 
@@ -2271,8 +2274,8 @@ times (256 - 64) db 0
     C4_V_MOV_B32         18, R_IMM(0)
     C4_V_MOV_B32         19, R_IMM(0)
     C4_S_WAITCNT_VMCNT   0
-    C4_V_MFMA_F32_16X16X32_BF16 16, R_VSRC(32), R_VSRC(40), R_VSRC(16)
-    C4_V_MFMA_F32_16X16X32_BF16 16, R_VSRC(36), R_VSRC(44), R_VSRC(16)
+    C4_MFMA_F32_16X16X32_BF16_X 16, R_VSRC(32), R_VSRC(40), R_VSRC(16)
+    C4_MFMA_F32_16X16X32_BF16_X 16, R_VSRC(36), R_VSRC(44), R_VSRC(16)
     PF_HAZ_MFMA
 
 .p2_shdn_acc:

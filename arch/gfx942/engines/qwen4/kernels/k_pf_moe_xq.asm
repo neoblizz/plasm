@@ -1,9 +1,9 @@
 ; ============================================================================
-; qwen4/kernels/k_pf_moe_xq.asm - CDNA4 (gfx950) c = 1 prefill: the routed-MoE
+; qwen4/kernels/k_pf_moe_xq.asm - CDNA3 (gfx942) c = 1 prefill: the routed-MoE
 ; input of T rows to fp8 for k_moe_ggu_fp8 (the same ops as FP8_QX of the
 ; decode k_moe_gu_fp8, so the same bytes and scales):
-;   xb = bf16_RNE(x); per 128-group s = max(amax |xb|, 1e-10) * (1/448);
-;   q = e4m3_RNE(clamp(xb * rcp(s), +-448))
+;   xb = bf16_RNE(x); per 128-group s = max(amax |xb|, 1e-10) * (1/240);
+;   q = e4m3fnuz_RNE(clamp(xb * rcp(s), +-240))
 ; Workgroup = token t, 512 threads, 4 floats a lane, one 32-lane half = one group.
 ; Kernarg (32 B): +0x00 u64 xq (u8 [T][2048])   +0x08 u64 xs (f32 [T][16])
 ;   +0x10 u64 x (f32 rows, stride ldx)   +0x18 u32 ldx

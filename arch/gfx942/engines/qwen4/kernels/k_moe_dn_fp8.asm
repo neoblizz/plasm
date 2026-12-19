@@ -1,10 +1,10 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_dn_fp8.asm - CDNA4 (gfx950) MoE down + weighted sum,
-; FP8 e4m3 experts with 128x128 F32 block scales (make FP8=1), B = 1 and
+; qwen4/kernels/k_moe_dn_fp8.asm - CDNA3 (gfx942) MoE down + weighted sum,
+; FP8 e4m3fnuz experts with 128x128 F32 block scales (make FP8=1), B = 1 and
 ; B = 4 (deduplicated experts), one source.
 ;
 ; Numerics: h (bf16 RNE, k_moe_gu_fp8 output) -> per (token, slot,
-; 128-group) s = max(amax, 1e-10) * (1/448), q = e4m3(clamp(h * rcp(s))).
+; 128-group) s = max(amax, 1e-10) * (1/240), q = e4m3fnuz(clamp(h * rcp(s))).
 ; out[t][r] = sum over waves w in order of (expert a part + expert b part) of
 ; sum over pairs k, 128-blocks kb of P(u, kb) * (w_scale * s * topk_w[t][slot]),
 ; P = fp8 MFMA dot of the block.
@@ -75,7 +75,7 @@ times (256 - 64) db 0
     C4_S_WAITCNT         (8 * (1 - (%1))), 0
 %assign _j 0
 %rep 4
-    C4_V_MFMA_F32_16X16X128_FP8 (192 + 4 * _j), (32 + 32 * (%1) + 8 * _j), (160 + 8 * _j), R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X (192 + 4 * _j), (32 + 32 * (%1) + 8 * _j), (160 + 8 * _j), R_IMM(0)
 %assign _j (_j + 1)
 %endrep
     C4_V_CMP_EQ_U32      R_IMM(1), 18

@@ -1,9 +1,11 @@
-# Makefile.misc - gfx950 qwen4 "misc" kernel group (HC / PLE / MTP / router / dedup / elementwise)
+# Makefile.misc - gfx942 qwen4 "misc" kernel group (HC / PLE / MTP / router / dedup / elementwise)
 # make -f Makefile.misc [all|verify|clean]   (run in the dev container)
 ROOT := ../../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx942/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 NASM ?= nasm
-OBJDUMP ?= /usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin/llvm-objdump
+LLVM ?= /opt/rocm/llvm/bin
+LLVM_BIN ?= $(LLVM)
+OBJDUMP ?= $(LLVM_BIN)/llvm-objdump
 BUILD := build/misc
 MISC_KERNELS := k_hc_norm k_hc_pre_mix k_hc_combine k_hc_comb_norm k_hc_up_mix_b4 \
 	k_ple_gate k_ple_conv_add k_init_hc k_mtp_pack_eh k_copy_f32 k_zero_f32 \
@@ -15,6 +17,9 @@ MISC_INC := $(ROOT)/toolchain/isa/cdna3_gfx942.inc q8_1_wave64_misc.inc c4_extra
 .PHONY: all verify clean
 all: $(MISC_BINS)
 
+$(BUILD)/k_moe_router.bin $(BUILD)/k_router_select_dedup_b4.bin: router_wave.inc c4_extra_router.inc
+$(BUILD)/k_hc_up_mix2_b4.bin $(BUILD)/k_router_select_dedup_b4.bin: pf_runahead.inc
+
 $(BUILD)/%.bin: %.asm $(MISC_INC)
 	@mkdir -p $(BUILD)
 	$(NASM) $(NASM_INC) -f bin -Wall -Werror -I$(ROOT)/ -o $@ $<
@@ -22,7 +27,8 @@ $(BUILD)/%.bin: %.asm $(MISC_INC)
 verify: $(MISC_BINS)
 	@for k in $(MISC_KERNELS); do \
 		printf '%-26s %6s B  ' $$k $$(stat -c %s $(BUILD)/$$k.bin); \
-		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx942 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		report=$$(python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx942 --objdump "$(OBJDUMP)" --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
+		printf '%s\n' "$$report" | tail -n 1; \
 	done
 
 clean:

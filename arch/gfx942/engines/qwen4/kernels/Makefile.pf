@@ -1,4 +1,4 @@
-# Makefile.pf - gfx950 qwen4 c = 1 batched prefill kernels (k_pf_*, pf_extra.inc)
+# Makefile.pf - gfx942 qwen4 c = 1 batched prefill kernels (k_pf_*, pf_extra.inc)
 # make -f Makefile.pf [all|clean]   (run in the dev container)
 ROOT := ../../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx942/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
@@ -11,6 +11,8 @@ PF_INC := $(ROOT)/toolchain/isa/cdna3_gfx942.inc pf_extra.inc gdn_common.inc
 
 .PHONY: all clean
 all: $(PF_BINS)
+
+$(BUILD)/k_pf_moe_xq.bin: moe_common.inc c4_extra_moe.inc
 
 $(BUILD)/%.bin: %.asm $(PF_INC)
 	@mkdir -p $(BUILD)

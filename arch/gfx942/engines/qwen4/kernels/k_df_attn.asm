@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_df_attn.asm - CDNA4 (gfx950) DFlash2 draft-block attention
+; qwen4/kernels/k_df_attn.asm - CDNA3 (gfx942) DFlash2 draft-block attention
 ; Causal GQA over the KV ring + the 8 block keys, with the q/k RMSNorm and
 ; NeoX RoPE of the block fused in. Output: Q8_1 rows for o_proj.
 ;
@@ -69,10 +69,6 @@ bits 64
     dd (%2)
 %endmacro
 
-; v_dot2c_f32_bf16 (VOP2 0x16): vdst += src0.bf16[0]*vsrc1.bf16[0] + src0.bf16[1]*vsrc1.bf16[1]
-%macro C4_V_DOT2C_F32_BF16 3            ; vdst, src0, vsrc1
-    C4_VOP2 0x16, %1, %2, %3
-%endmacro
 ; v_pk_fma_f32 vdst[2], src0[2] (lo broadcast: op_sel_hi 0), src1[2], src2[2] (VOP3P 0x30)
 %macro C4_V_PK_FMA_F32_BC0 4            ; vdst, src0, src1, src2 (9-bit, even VGPRs)
     dd (0xD3B04000 | ((%1) & 0xFF))
@@ -101,8 +97,8 @@ times (256 - 64) db 0
 %macro SCORE_ACC 2                      ; vdst += q . raw, then the 8-lane sum
 %assign %%j 0
 %rep 8
-    C4_V_DOT2C_F32_BF16  %2, R_VSRC(V_QH + %%j), ((%1) + %%j)
-    C4_V_DOT2C_F32_BF16  %2, R_VSRC(V_QL + %%j), ((%1) + %%j)
+    C4_DOT2C_F32_BF16_X  %2, R_VSRC(V_QH + %%j), ((%1) + %%j), V_QT, V_QT + 1
+    C4_DOT2C_F32_BF16_X  %2, R_VSRC(V_QL + %%j), ((%1) + %%j), V_QT, V_QT + 1
 %assign %%j (%%j + 1)
 %endrep
     C4_HAZ_DOT
@@ -342,7 +338,7 @@ times (256 - 64) db 0
     C4_V_MOV_B32         V_S, R_IMM(0)
 %assign _j 0
 %rep 8
-    C4_V_DOT2C_F32_BF16  V_S, R_VSRC(V_QH + _j), (V_BUF + 24 + _j)
+    C4_DOT2C_F32_BF16_X  V_S, R_VSRC(V_QH + _j), (V_BUF + 24 + _j), V_QT, V_QT + 1
 %assign _j (_j + 1)
 %endrep
     SCORE_ACC            (V_BUF + 16), V_S

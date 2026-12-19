@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_lmhead_q4_0_ns.asm - CDNA4 (gfx950) N_SEQ LM head (-DNS_HEAD):
+; qwen4/kernels/k_lmhead_q4_0_ns.asm - CDNA3 (gfx942) N_SEQ LM head (-DNS_HEAD):
 ; Q4_0 W (M x 2048, M % 16 == 0) x Q8_1 x of 32 or 64 tokens, int8 MFMA
 ; (v_mfma_i32_16x16x32_i8), fused partial argmax. Same logit bits as
 ; k_gemv_q4_0_mf / k_gemv_q4_0_b4_lx -DBN (K = 2048):
@@ -11,7 +11,7 @@
 ;   then (S0 + S1) + (S2 + S3) over the chunks.
 ; Persistent: WG g takes row tiles of 16 rows rt = g, g + G, ... Wave w: chunk
 ; c = w & 3, token half h = w >> 2 (32 tokens = 2 tiles of 16). x of the wave
-; (B operands) stays in VGPRs, dx and -8 sx in LDS. W: the WG loads each row
+; (B operands), dx and -8 sx stay in VGPRs. W: the WG loads each row
 ; tile (18 KiB) coalesced, block pair per thread (36 B), 2 tiles ahead, and
 ; writes qs [b][row] and d_w [b][row] to an LDS double buffer; the waves read
 ; the A dwords from LDS. Chunk sums go through LDS; wave (c, h) adds the 4 chunks for
@@ -31,11 +31,13 @@ bits 64
 %include "cdna3_gfx942.inc"
 %include "c4_extra_gpuloop.inc"
 
-%define SL      0               ; chunk sums [buf][h][t][c][lane] 16 B (2 x 16 KiB)
-%define XSL     32768           ; (dx, -8 sx) [c][j][h][t][p] 8 B (32 KiB); at the end: candidates
-%define WL      65536           ; W row tile [buf]: qs [b][row] 16 B, d_w at WDO [b][row] f32 (buf ^ 32768)
+; Each 32 KiB bank holds a 20 KiB W buffer and 8 KiB of chunk sums for
+; token half h = bank. Reuse the first W buffer for final argmax candidates.
+%define WL      0
 %define WDO     16384
-%define LDSB    (WL + 32768 + WDO + 4096)
+%define SL      (WL + WDO + 4096)
+%define XSL     WL
+%define LDSB    (SL + 32768 + 8192)
 
 %macro MFMA_I32_16X16X32_I8 4   ; vdst, src0, src1, src2 (9-bit operands)
     dd (0xD3D70000 | ((%1) & 0xFF))
@@ -83,8 +85,8 @@ bits 64
 %define V_DLW   10              ; d_w write: WL + WDO + 128 q + 4 r
 %define V_ARD   11              ; A read: WL + 256 c + 16 p + 4 g (+ 1024 j)
 ; v12: free
-%define V_SW    13              ; S write: SL + 8192 h + 1024 c + 16 lane (+ 4096 t, ^ 16384 buf)
-%define V_SR    14              ; S read: SL + 8192 h + 4096 (c & 1) + 16 lane + 8 (c >> 1) (+ 1024 c')
+%define V_SW    13              ; S write: SL + 32768 h + 1024 c + 16 lane (+ 4096 t)
+%define V_SR    14              ; S read: SL + 32768 h + 4096 (c & 1) + 16 lane + 8 (c >> 1) (+ 1024 c')
 %define V_ROW   15              ; 4 g + 2 (c >> 1)
 %define V_YA    16              ; y + tok y_stride + 4 V_ROW (2)
 %define V_XA    136             ; init (in V_D): x qs address per tile (2 x 2)
@@ -265,7 +267,6 @@ times (256 - 64) db 0
     C4_S_MOV_B32         29, 28
     C4_S_MOV_B32_LIT     30, 0x0F0F0F0F
     C4_S_MOV_B32_LIT     38, 18432                  ; row tile bytes
-    C4_S_MOV_B32_LIT     37, 16384
     C4_S_MOV_B32_LIT     39, 32768
     C4_S_MOV_B64         32, S_EXEC
 %assign _e 0
@@ -288,20 +289,20 @@ times (256 - 64) db 0
     C4_V_LSHLREV_B32     V_DRD, R_IMM(4), V_G
     C4_V_ADD_U32         V_DRD, 23, V_DRD           ; + 16 g
     ; S addresses
-    C4_S_LSHL_B32        23, 20, R_IMM(3)
+    C4_S_LSHL_B32        23, 20, R_IMM(5)
     C4_S_ADD_U32         23, 23, 19
     C4_S_LSHL_B32        23, 23, R_IMM(10)
-    C4_S_ADD_U32_LIT     23, 23, SL                 ; SL + 8192 h + 1024 c
+    C4_S_ADD_U32_LIT     23, 23, SL                 ; SL + 32768 h + 1024 c
     C4_V_LSHLREV_B32     V_SW, R_IMM(4), 0
     C4_V_ADD_U32         V_SW, 23, V_SW
     C4_S_AND_B32         26, 19, R_IMM(1)
     C4_S_LSHL_B32        26, 26, R_IMM(12)
-    C4_S_LSHL_B32        27, 20, R_IMM(13)
+    C4_S_LSHL_B32        27, 20, R_IMM(15)
     C4_S_ADD_U32         26, 26, 27
     C4_S_LSHR_B32        27, 19, R_IMM(1)
     C4_S_LSHL_B32        27, 27, R_IMM(3)
     C4_S_ADD_U32         26, 26, 27
-    C4_S_ADD_U32_LIT     26, 26, SL                 ; SL + 8192 h + 4096 (c & 1) + 8 (c >> 1)
+    C4_S_ADD_U32_LIT     26, 26, SL                 ; SL + 32768 h + 4096 (c & 1) + 8 (c >> 1)
     C4_V_LSHLREV_B32     V_SR, R_IMM(4), 0
     C4_V_ADD_U32         V_SR, 26, V_SR
     ; combine lane: rows 4 g + 2 (c >> 1) + {0, 1}, token 32 h + 16 (c & 1) + p
@@ -422,11 +423,10 @@ times (256 - 64) db 0
     C4_DS_READ_B64       (V_C + 2 * _c), V_SR, (1024 * _c)
 %assign _c (_c + 1)
 %endrep
-    C4_V_XOR_B32         V_SW, 37, V_SW             ; other S buffer for the next tile
-    C4_V_XOR_B32         V_SR, 37, V_SR
     C4_V_XOR_B32         V_ARD, 39, V_ARD           ; other W buffer
     C4_V_XOR_B32         V_DRD, 39, V_DRD
     C4_S_WAITCNT_LGKMCNT 0
+    C4_S_BARRIER                                    ; all readers done with the single S buffer
     PK_ADD_F32           V_C, R_VSRC(V_C), R_VSRC(V_C + 2), 0, 3
     PK_ADD_F32           (V_C + 4), R_VSRC(V_C + 4), R_VSRC(V_C + 6), 0, 3
     PK_ADD_F32           V_C, R_VSRC(V_C), R_VSRC(V_C + 4), 0, 3
@@ -451,7 +451,7 @@ times (256 - 64) db 0
 
     ; ---- per WG and token: the best of the 8 lanes (4 g x 2 row pairs) -> partials ----
     C4_S_WAITCNT         0, 0
-    C4_S_BARRIER                                    ; all waves done with XS
+    C4_S_BARRIER                                    ; all waves done with W
     C4_V_LSHLREV_B32     V_T, R_IMM(3), V_TOK
     C4_S_LSHR_B32        27, 19, R_IMM(1)
     C4_S_LSHL_B32        27, 27, R_IMM(2)

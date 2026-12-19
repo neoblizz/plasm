@@ -22,7 +22,7 @@
 %ifndef DF_DYN_CONV0_STAGE_INC
 %define DF_DYN_CONV0_STAGE_INC
 
-; Zero-NOP 4-way interleaved WAVE64_SUM_F32
+; 4-way interleaved row16 reduction followed by wave64 combines
 %macro DF_WAVE64_SUM4_F32 5             ; v0, v1, v2, v3, vt_base (4 temps)
     C4_VOP2_DPP C4_RED_ADD_F32, %1, %1, %1, DPP_QUAD_PERM(1,0,3,2), 0xF, 0xF, 0
     C4_VOP2_DPP C4_RED_ADD_F32, %2, %2, %2, DPP_QUAD_PERM(1,0,3,2), 0xF, 0xF, 0
@@ -44,31 +44,14 @@
     C4_VOP2_DPP C4_RED_ADD_F32, %3, %3, %3, DPP_ROW_MIRROR, 0xF, 0xF, 0
     C4_VOP2_DPP C4_RED_ADD_F32, %4, %4, %4, DPP_ROW_MIRROR, 0xF, 0xF, 0
 
-    C4_V_MOV_B32         (%5) + 0, R_VSRC(%1)
-    C4_V_MOV_B32         (%5) + 1, R_VSRC(%2)
-    C4_V_MOV_B32         (%5) + 2, R_VSRC(%3)
-    C4_V_MOV_B32         (%5) + 3, R_VSRC(%4)
-    C4_V_PERMLANE16_SWAP_B32 (%5) + 0, %1
-    C4_V_PERMLANE16_SWAP_B32 (%5) + 1, %2
-    C4_V_PERMLANE16_SWAP_B32 (%5) + 2, %3
-    C4_V_PERMLANE16_SWAP_B32 (%5) + 3, %4
-    C4_V_ADD_F32         %1, R_VSRC((%5) + 0), %1
-    C4_V_ADD_F32         %2, R_VSRC((%5) + 1), %2
-    C4_V_ADD_F32         %3, R_VSRC((%5) + 2), %3
-    C4_V_ADD_F32         %4, R_VSRC((%5) + 3), %4
-
-    C4_V_MOV_B32         (%5) + 0, R_VSRC(%1)
-    C4_V_MOV_B32         (%5) + 1, R_VSRC(%2)
-    C4_V_MOV_B32         (%5) + 2, R_VSRC(%3)
-    C4_V_MOV_B32         (%5) + 3, R_VSRC(%4)
-    C4_V_PERMLANE32_SWAP_B32 (%5) + 0, %1
-    C4_V_PERMLANE32_SWAP_B32 (%5) + 1, %2
-    C4_V_PERMLANE32_SWAP_B32 (%5) + 2, %3
-    C4_V_PERMLANE32_SWAP_B32 (%5) + 3, %4
-    C4_V_ADD_F32         %1, R_VSRC((%5) + 0), %1
-    C4_V_ADD_F32         %2, R_VSRC((%5) + 1), %2
-    C4_V_ADD_F32         %3, R_VSRC((%5) + 2), %3
-    C4_V_ADD_F32         %4, R_VSRC((%5) + 3), %4
+    C4_RED_PL16          C4_RED_ADD_F32, %1, (%5) + 0
+    C4_RED_PL16          C4_RED_ADD_F32, %2, (%5) + 1
+    C4_RED_PL16          C4_RED_ADD_F32, %3, (%5) + 2
+    C4_RED_PL16          C4_RED_ADD_F32, %4, (%5) + 3
+    C4_RED_PL32          C4_RED_ADD_F32, %1, (%5) + 0
+    C4_RED_PL32          C4_RED_ADD_F32, %2, (%5) + 1
+    C4_RED_PL32          C4_RED_ADD_F32, %3, (%5) + 2
+    C4_RED_PL32          C4_RED_ADD_F32, %4, (%5) + 3
 %endmacro
 
 %macro DF_DOT4_ROW_ACC 6                ; acc, wq, dw, qx, dx, vt (8 temps)

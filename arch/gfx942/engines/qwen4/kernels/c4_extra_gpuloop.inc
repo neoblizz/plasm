@@ -1,8 +1,8 @@
 ; ============================================================================
-; c4_extra_gpuloop.inc - extra gfx950 encoders for the GPU decode-loop kernels
+; c4_extra_gpuloop.inc - extra gfx942 encoders for the GPU decode-loop kernels
 ; (k_tok_embed, k_ple_lookup: 64-bit SALU hash and long division).
 ; Test lines: c4_extra_gpuloop_tests.asm, checked with
-;   python3 toolchain/verify/cdna4_verify.py --inc arch/gfx942/engines/qwen4/kernels/c4_extra_gpuloop.inc \
+;   python3 toolchain/verify/cdna4_verify.py --mcpu gfx942 --inc arch/gfx942/engines/qwen4/kernels/c4_extra_gpuloop.inc \
 ;           --tests arch/gfx942/engines/qwen4/kernels/c4_extra_gpuloop_tests.asm
 ; ============================================================================
 %ifndef C4_EXTRA_GPULOOP_INC

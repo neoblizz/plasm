@@ -1,14 +1,14 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_ggu_fp8.asm - CDNA4 (gfx950) grouped MoE gate + up +
-; SwiGLU, FP8 e4m3 experts with 128x128 F32 block scales (make FP8=1), prefill
+; qwen4/kernels/k_moe_ggu_fp8.asm - CDNA3 (gfx942) grouped MoE gate + up +
+; SwiGLU, FP8 e4m3fnuz experts with 128x128 F32 block scales (make FP8=1), prefill
 ; chunks of T rows (picks sorted by expert, tiles of up to 128 picks of one
 ; expert: the weights of a tile are read once).
 ;
-; In: xq e4m3 [T][2048] + xs f32 [T][16] (x -> bf16 RNE -> per 128-group
-; s = max(amax, 1e-10) * (1/448), q = e4m3(clamp(x * rcp(s))), made once per
+; In: xq e4m3fnuz [T][2048] + xs f32 [T][16] (x -> bf16 RNE -> per 128-group
+; s = max(amax, 1e-10) * (1/240), q = e4m3fnuz(clamp(x * rcp(s))), made once per
 ; row). Per pick: g, u = sum over kb of P(kb) * w_scale * xs (fp8 MFMA),
-; h = silu(g) * u -> bf16 (RNE) -> per 128 rows: s = max(amax, 1e-10) * (1/448),
-; hq = e4m3(clamp(h * rcp(s))) (the down input, as k_moe_dn_fp8).
+; h = silu(g) * u -> bf16 (RNE) -> per 128 rows: s = max(amax, 1e-10) * (1/240),
+; hq = e4m3fnuz(clamp(h * rcp(s))) (the down input, as k_moe_dn_fp8).
 ;
 ; Kernarg (96 B):
 ;   +0x00 hq u8 [P][512] (sorted pick index q), +0x08 hs f32 [P][4],
@@ -30,10 +30,9 @@ bits 64
 %include "c4_extra_moe.inc"
 
 %define XROW        272             ; LDS bytes per pick row of a chunk (256 + 16 pad)
-%define LDS_XB1     34816           ; x chunk buffers [128][272] at 0 and LDS_XB1
-%define LDS_XS      69632           ; f32 [128][16]
-%define LDS_AMX     77824           ; f32 [8 waves][128]
-%define LDS_BYTES   81920
+%define LDS_XS      (128 * XROW)    ; f32 [128][16] after one x chunk
+%define LDS_AMX     (LDS_XS + 8192) ; f32 [8 waves][128]
+%define LDS_BYTES   (LDS_AMX + 4096)
 
 %define V_A         16              ; buffer b at +32 b: kb j gate +16 j, up +16 j + 8
 %define V_X         80              ; x staging (64 B)
@@ -74,31 +73,26 @@ times (256 - 64) db 0
 %%skip:
 %endmacro
 
-; B (16 picks of subtile %2, K block %3 of LDS buffer %1) and xs (kb %4) into B buffer %5
-%macro BREAD 5
-%if (%1) == 0
-    C4_DS_READ_B128      (V_B + 8 * (%5)), 7, (XROW * 16 * (%2) + 128 * (%3))
-    C4_DS_READ_B128      (V_B + 8 * (%5) + 4), 7, (XROW * 16 * (%2) + 128 * (%3) + 64)
-%else
-    C4_DS_READ_B128      (V_B + 8 * (%5)), 13, (XROW * 16 * (%2) + 128 * (%3))
-    C4_DS_READ_B128      (V_B + 8 * (%5) + 4), 13, (XROW * 16 * (%2) + 128 * (%3) + 64)
-%endif
-    C4_DS_READ_B32       (V_XSB + (%5)), 6, (1024 * (%2) + 4 * (%4))
+; B (16 picks of subtile %1, K block %2) and xs (kb %3) into B buffer %4
+%macro BREAD 4
+    C4_DS_READ_B128      (V_B + 8 * (%4)), 7, (XROW * 16 * (%1) + 128 * (%2))
+    C4_DS_READ_B128      (V_B + 8 * (%4) + 4), 7, (XROW * 16 * (%1) + 128 * (%2) + 64)
+    C4_DS_READ_B32       (V_XSB + (%4)), 6, (1024 * (%1) + 4 * (%3))
 %endmacro
 
-; K block %2 of LDS / weight buffer %1 (kb 2 b + %2 of the iteration), subtiles s < S
+; K block %2 of weight buffer %1 (kb 2 b + %2 of the iteration), subtiles s < S
 %macro KBLK 2
 %assign _b (%1)
 %assign _j (%2)
-    BREAD                _b, 0, _j, (2 * _b + _j), 0
+    BREAD                0, _j, (2 * _b + _j), 0
 %assign _s 0
 %rep 8
     C4_S_WAITCNT_LGKMCNT 0
 %if _s < 7
-    BREAD                _b, (_s + 1), _j, (2 * _b + _j), ((_s + 1) & 1)
+    BREAD                (_s + 1), _j, (2 * _b + _j), ((_s + 1) & 1)
 %endif
-    C4_V_MFMA_F32_16X16X128_FP8 V_DG, (V_A + 32 * _b + 16 * _j), (V_B + 8 * (_s & 1)), R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 V_DU, (V_A + 32 * _b + 16 * _j + 8), (V_B + 8 * (_s & 1)), R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X V_DG, (V_A + 32 * _b + 16 * _j), (V_B + 8 * (_s & 1)), R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X V_DU, (V_A + 32 * _b + 16 * _j + 8), (V_B + 8 * (_s & 1)), R_IMM(0)
     C4_V_MUL_F32         V_SCG, (40 + 2 * _b + _j), (V_XSB + (_s & 1))
     C4_V_MUL_F32         V_SCU, (56 + 2 * _b + _j), (V_XSB + (_s & 1))
     C4_HAZ_MFMA_F8
@@ -117,15 +111,17 @@ times (256 - 64) db 0
 %%end:
 %endmacro
 
-; chunk 2 it + %1 (LDS / weight buffer %1)
+; chunk 2 it + %1 (weight buffer %1). Drain every wave's last BREAD
+; (including the speculative s+1) before reusing the single x tile.
 %macro CHUNK 1
-    C4_S_WAITCNT_VMCNT   0
+    C4_S_WAITCNT         0, 0
+    C4_S_BARRIER
     C4_S_CMP_GE_U32      27, S_S
     C4_S_CBRANCH_SCC1    %%nox
-    C4_DS_WRITE_B128     12, V_X, (LDS_XB1 * (%1))
-    C4_DS_WRITE_B128     12, (V_X + 4), (LDS_XB1 * (%1) + 16)
-    C4_DS_WRITE_B128     12, (V_X + 8), (LDS_XB1 * (%1) + 32)
-    C4_DS_WRITE_B128     12, (V_X + 12), (LDS_XB1 * (%1) + 48)
+    C4_DS_WRITE_B128     12, V_X, 0
+    C4_DS_WRITE_B128     12, (V_X + 4), 16
+    C4_DS_WRITE_B128     12, (V_X + 8), 32
+    C4_DS_WRITE_B128     12, (V_X + 12), 48
 %if (%1) == 0
     C4_S_CMP_EQ_U32      S_IT, R_IMM(0)
     C4_S_CBRANCH_SCC0    %%nox
@@ -163,7 +159,6 @@ times (256 - 64) db 0
     C4_S_AND_B32         29, 2, R_IMM(3)            ; rb
     FP8_QX_CONST         80
     C4_S_MOV_B32_LIT     76, XROW
-    C4_S_MOV_B32_LIT     77, LDS_XB1
     C4_S_MOV_B32_LIT     78, LDS_XS
     C4_S_MOV_B32_LIT     79, LDS_AMX
 %assign _i 0
@@ -240,7 +235,7 @@ times (256 - 64) db 0
     GLD_X4               192, 10, 14, 0
 .noxs:
     ; LDS addresses: x write pk * 272 + part * 64; xs write XS + pk * 64 + part * 16;
-    ; B read n * 272 + 16 c (buffer 1: + LDS_XB1); xs read XS + n * 64 (+ 4 kb)
+    ; B read n * 272 + 16 c; xs read XS + n * 64 (+ 4 kb)
     C4_V_LSHLREV_B32     11, R_IMM(6), 9
     C4_V_MAD_U32_U24     12, R_VSRC(8), 76, R_VSRC(11)
     C4_V_LSHLREV_B32     11, R_IMM(4), 9
@@ -248,7 +243,6 @@ times (256 - 64) db 0
     C4_V_ADD_U32         15, 78, 15
     C4_V_LSHLREV_B32     11, R_IMM(4), 3
     C4_V_MAD_U32_U24     7, R_VSRC(2), 76, R_VSRC(11)
-    C4_V_ADD_U32         13, 77, 7
     C4_V_LSHLREV_B32     6, R_IMM(6), 2
     C4_V_ADD_U32         6, 78, 6
 

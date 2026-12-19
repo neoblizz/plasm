@@ -1,12 +1,12 @@
 ; ============================================================================
-; qwen4/kernels/k_repack_bf16_to_fp8.asm - CDNA4 (gfx950) Boot Repack Kernel
-; Converts BF16 row-major output.weight [M][2048] -> MFMA-packed FP8 E4M3FN
+; qwen4/kernels/k_repack_bf16_to_fp8.asm - CDNA3 (gfx942) Boot Repack Kernel
+; Converts BF16 row-major output.weight [M][2048] -> MFMA-packed FP8 E4M3FNUZ
 ; W_fp8 + per-128-K BF16 ceiling scales W_scale (for k_df_lmhead_fp8_b7_topk16).
 ;
 ; Output layouts (K = 2048 = 16 blocks of 128; M multiple of 16; N_TILES = M/16):
 ;   W_fp8   (M * 2048 B = 508.56 MB for M=248320):
 ;     [rb 0..N_TILES-1][kb 0..15][chunk 0..1][lane 0..63][16 B]
-;     Exact v_mfma_f32_16x16x128_f8f6f4 direct-load order (ZERO LDS transpose!):
+;     Four v_mfma_f32_16x16x32_fp8_fp8 slices in the same order for both operands:
 ;       lane = 16*g + r (r=row 0..15, g=0..3)
 ;       chunk 0 (+0):    row 16*rb+r, K = 128*kb + 16*g .. +15
 ;       chunk 1 (+1024): row 16*rb+r, K = 128*kb + 64 + 16*g .. +15
@@ -114,10 +114,10 @@ times (256 - 64) db 0
     C4_S_MOV_B32_LIT     20, 0xFFFF0000             ; BF16 upper mask
     C4_S_MOV_B32_LIT     21, 0x7FFFFFFF             ; abs mask
     C4_S_MOV_B32_LIT     22, 0x2EDBE6FF             ; 1e-10
-    C4_S_MOV_B32_LIT     23, 0x3B124925             ; 1/448
+    C4_S_MOV_B32_LIT     23, 0x3B888889             ; 1/240
     C4_S_MOV_B32_LIT     24, 0x0000FFFF             ; BF16 ceil round-up
-    C4_S_MOV_B32_LIT     25, 0x43E00000             ; +448.0
-    C4_S_MOV_B32_LIT     26, 0xC3E00000             ; -448.0
+    C4_S_MOV_B32_LIT     25, 0x43700000             ; +240.0
+    C4_S_MOV_B32_LIT     26, 0xC3700000             ; -240.0
 
     C4_S_WAITCNT_VMCNT   0
 
@@ -147,7 +147,7 @@ times (256 - 64) db 0
     C4_V_MAX_F32         42, R_VSRC(43), 42
     ; Reduce max across 16 lanes of this row (128 elements!)
     C4_ROW16_RED         C4_RED_MAX_F32, 42, 43
-    ; scale_f32 = max(amax, 1e-10) * (1/448), ceiling to BF16 -> v(12 + _j)
+    ; scale_f32 = max(amax, 1e-10) * (1/240), ceiling to BF16 -> v(12 + _j)
     C4_V_MAX_F32         42, 22, 42
     C4_V_MUL_F32         42, 23, 42
     C4_V_ADD_U32         42, 24, 42

@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_hc_dn_b4.asm - CDNA4 (gfx950) fused HC combine + grouped
+; qwen4/kernels/k_hc_dn_b4.asm - CDNA3 (gfx942) fused HC combine + grouped
 ;   RMSNorm + Q8_1 + hc down/inject GEMV (Q8_0, K = 8192), B = 4, split-K by
 ;   stream. Replaces k_hc_comb_norm (or k_hc_norm) + k_gemv_q8_b4_k8192.
 ;
@@ -79,22 +79,6 @@ times (256 - 64) db 0
     C4_VOP2_DPP          C4_RED_ADD_F32, 118, 118, 118, %1, 0xF, 0xF, 0
     C4_VOP2_DPP          C4_RED_ADD_F32, 119, 119, 119, %1, 0xF, 0xF, 0
     C4_VOP2_DPP          C4_RED_ADD_F32, 120, 120, 120, %1, 0xF, 0xF, 0
-%endmacro
-%macro PL4 1                        ; C4_V_PERMLANE16/32_SWAP_B32 macro name
-    C4_V_MOV_B32         48, R_VSRC(117)
-    C4_V_MOV_B32         49, R_VSRC(118)
-    C4_V_MOV_B32         50, R_VSRC(119)
-    C4_V_MOV_B32         51, R_VSRC(120)
-    C4_HAZ_DPP
-    %1                   48, 117
-    %1                   49, 118
-    %1                   50, 119
-    %1                   51, 120
-    C4_HAZ_DPP
-    C4_VOP2              C4_RED_ADD_F32, 117, R_VSRC(48), 117
-    C4_VOP2              C4_RED_ADD_F32, 118, R_VSRC(49), 118
-    C4_VOP2              C4_RED_ADD_F32, 119, R_VSRC(50), 119
-    C4_VOP2              C4_RED_ADD_F32, 120, R_VSRC(51), 120
 %endmacro
 
 ; one W row (i): v(117+i) = (dw * dx) * float(dot(qw, qx))  (k8192 GEMV order)
@@ -353,7 +337,7 @@ times (256 - 64) db 0
     ; --- y -> bf16 (RNE) -> LDS (thread t: elements 8t .. 8t+7) ---
 %assign _k 0
 %rep 4
-    C4_V_CVT_PK_BF16_F32 (V_XB + _k), R_VSRC(V_Y + 2*_k), R_VSRC(V_Y + 2*_k + 1)
+    C4_CVT_PK_BF16_F32_X (V_XB + _k), R_VSRC(V_Y + 2*_k), R_VSRC(V_Y + 2*_k + 1), V_A, V_A + 1
 %assign _k (_k + 1)
 %endrep
     C4_V_LSHLREV_B32     64, R_IMM(4), 0
@@ -379,12 +363,11 @@ times (256 - 64) db 0
 %rep 16
 %assign _i 0
 %rep 4
-    C4_V_DOT2C_F32_BF16  (V_F + _i), R_VSRC(V_WB + 16*_i + _k), (V_XB + _k)
+    C4_DOT2C_F32_BF16_X  (V_F + _i), R_VSRC(V_WB + 16*_i + _k), (V_XB + _k), V_A, V_A + 1
 %assign _i (_i + 1)
 %endrep
 %assign _k (_k + 1)
 %endrep
-    C4_HAZ_DOT
 %else
     ; --- Q8_1 quad quantizer (k_hc_comb_norm HC_Q8_QUAD math) -> LDS ---
     C4_S_MOV_B32_LIT     48, 0x7FFFFFFF
@@ -472,8 +455,12 @@ times (256 - 64) db 0
     DPP4                 DPP_QUAD_PERM(2,3,0,1)
     DPP4                 DPP_ROW_HALF_MIRROR
     DPP4                 DPP_ROW_MIRROR
-    PL4                  C4_V_PERMLANE16_SWAP_B32
-    PL4                  C4_V_PERMLANE32_SWAP_B32
+%assign _i 0
+%rep 4
+    C4_RED_PL16          C4_RED_ADD_F32, (V_F + _i), (V_A + _i)
+    C4_RED_PL32          C4_RED_ADD_F32, (V_F + _i), (V_A + _i)
+%assign _i (_i + 1)
+%endrep
 
     ; lane 0 stores P[c][tok][row] for rows < M ; P += c*8192 + tok*2048
     C4_S_LSHL_B32        31, 28, R_IMM(2)

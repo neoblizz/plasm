@@ -1,8 +1,8 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_bf16x.asm - CDNA4 (gfx950) BF16 dense GEMV for the FP8
+; qwen4/kernels/k_gemv_bf16x.asm - CDNA3 (gfx942) BF16 dense GEMV for the FP8
 ; build (make FP8=1): y[t] = W (M x K, BF16 row-major [out][in]) . bf16(x[t]).
-; x is f32 in memory; each WG rounds it to bf16 (RNE, v_cvt_pk_bf16_f32) into
-; LDS once. The dot products are v_dot2c_f32_bf16 (f32 accumulate), as the
+; x is f32 in memory; each WG rounds it to bf16 (RNE, C4_CVT_PK_BF16_F32_X) into
+; LDS once. The dot products are packed f32 FMA (f32 accumulate), as the
 ; vLLM / HF reference (bf16 activations, f32 accumulation).
 ;
 ; Variants (compile time):
@@ -42,7 +42,7 @@
 ; ============================================================================
 bits 64
 %include "cdna3_gfx942.inc"
-%include "c4_extra_bf16.inc"
+%include "bf16_gemv.inc"
 
 %define NT      4
 %define RG      4
@@ -173,46 +173,6 @@ times (256 - 64) db 0
 %endrep
 %endmacro
 
-; ---- reduce-scatter of the 16 accumulators over 64 lanes (k_lmhead_q4_0_b4_r128) ----
-%macro REDUCE 0
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 8
-    C4_V_PERMLANE32_SWAP_B32 (V_ACC + %%i), (V_ACC + %%i + 8)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 8
-    C4_V_ADD_F32         (V_ACC + %%i), R_VSRC(V_ACC + %%i), (V_ACC + %%i + 8)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 (V_ACC + %%i), (V_ACC + %%i + 4)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 4
-    C4_V_ADD_F32         (V_ACC + %%i), R_VSRC(V_ACC + %%i), (V_ACC + %%i + 4)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 0, V_ACC + 0, DPP_ROW_ROR(8), 0xF, 0x3, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 1, V_ACC + 1, V_ACC + 1, DPP_ROW_ROR(8), 0xF, 0x3, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 2, V_ACC + 2, DPP_ROW_ROR(8), 0xF, 0xC, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 1, V_ACC + 3, V_ACC + 3, DPP_ROW_ROR(8), 0xF, 0xC, 0
-    C4_HAZ_DPP
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 0, V_ACC + 0, DPP_ROW_ROR(12), 0xF, 0x5, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 1, V_ACC + 1, DPP_ROW_ROR(4), 0xF, 0xA, 0
-    C4_HAZ_DPP
-    C4_V_ADD_F32_DPP     V_ACC, V_ACC, V_ACC, DPP_QUAD_PERM(1,0,3,2)
-    C4_HAZ_DPP
-    C4_V_ADD_F32_DPP     V_ACC, V_ACC, V_ACC, DPP_QUAD_PERM(2,3,0,1)
-%endmacro
-
 ; ---- store V_U+%1 to y (s pair %2) row V_U+%3 for the lanes in s[80:81] ----
 %macro YSTORE 3
     C4_S_AND_SAVEEXEC_B64 88, 80
@@ -223,8 +183,7 @@ times (256 - 64) db 0
 
 ; ---- group end: reduce, epilogue of group g = s30 + (s72 >> s74), zero acc ----
 %macro GROUP_END 0
-    C4_HAZ_DOT
-    REDUCE
+    REDUCE16
     C4_S_LSHR_B32        31, 72, 74
     C4_S_ADD_U32         31, 31, 30
     C4_S_MUL_I32         33, 31, 76                 ; first row of the group (per matrix)
@@ -297,23 +256,7 @@ times (256 - 64) db 0
 %assign %%q (%%q + 1)
 %endrep
     C4_S_WAITCNT_LGKMCNT 0
-%assign %%q 0
-%rep CC
-%assign %%d 0
-%rep 4
-%assign %%r 0
-%rep RG
-%assign %%t 0
-%rep NT
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 4 + %%r), R_VSRC(%1 + (%%r * CC + %%q) * 4 + %%d), (V_X + (%%q * NT + %%t) * 4 + %%d)
-%assign %%t (%%t + 1)
-%endrep
-%assign %%r (%%r + 1)
-%endrep
-%assign %%d (%%d + 1)
-%endrep
-%assign %%q (%%q + 1)
-%endrep
+    BF16_GEMV_TILE       %1, RG, CC
     C4_S_CMP_EQ_U32      32, 75
     C4_S_CBRANCH_SCC0    %%nogend
     GROUP_END
@@ -485,7 +428,7 @@ times (256 - 64) db 0
     C4_S_AND_SAVEEXEC_B64 88, S_VCC
 %assign _c 0
 %rep 4
-    C4_V_CVT_PK_BF16_F32 (V_ST + 8 * _i + _c), R_VSRC(V_ST + 8 * _i + 2 * _c), R_VSRC(V_ST + 8 * _i + 2 * _c + 1)
+    C4_CVT_PK_BF16_F32_X (V_ST + 8 * _i + _c), R_VSRC(V_ST + 8 * _i + 2 * _c), R_VSRC(V_ST + 8 * _i + 2 * _c + 1), 14, 15
 %assign _c (_c + 1)
 %endrep
     C4_DS_WRITE_B128     (V_SA + _i), (V_ST + 8 * _i), 0
@@ -558,7 +501,7 @@ times (256 - 64) db 0
     C4_S_AND_SAVEEXEC_B64 88, S_VCC
 %assign _c 0
 %rep 4
-    C4_V_CVT_PK_BF16_F32 (V_ST + 8 * _i + _c), R_VSRC(V_ST + 8 * _i + 2 * _c), R_VSRC(V_ST + 8 * _i + 2 * _c + 1)
+    C4_CVT_PK_BF16_F32_X (V_ST + 8 * _i + _c), R_VSRC(V_ST + 8 * _i + 2 * _c), R_VSRC(V_ST + 8 * _i + 2 * _c + 1), 14, 15
 %assign _c (_c + 1)
 %endrep
     C4_DS_WRITE_B128     (V_SA + 8 + _i), (V_ST + 8 * _i), 0

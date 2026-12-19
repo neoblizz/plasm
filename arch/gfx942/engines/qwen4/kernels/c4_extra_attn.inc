@@ -1,7 +1,7 @@
 ; ============================================================================
-; c4_extra_attn.inc - extra CDNA4 (gfx950) encoders for the attention perf pass
+; c4_extra_attn.inc - extra CDNA3 (gfx942) encoders for the attention perf pass
 ; (k_gqa_gate_fast split-K). Bytes checked with
-;   python3 toolchain/verify/cdna4_verify.py --inc arch/gfx942/engines/qwen4/kernels/c4_extra_attn.inc \
+;   python3 toolchain/verify/cdna4_verify.py --mcpu gfx942 --inc arch/gfx942/engines/qwen4/kernels/c4_extra_attn.inc \
 ;           --tests arch/gfx942/engines/qwen4/kernels/c4_extra_attn_tests.asm
 ; ============================================================================
 %ifndef C4_EXTRA_ATTN_INC

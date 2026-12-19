@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_hc_fused_bf16.asm - CDNA4 (gfx950) single-dispatch fused B=4
+; qwen4/kernels/k_hc_fused_bf16.asm - CDNA3 (gfx942) single-dispatch fused B=4
 ; BF16 HC combine + grouped RMSNorm + HC down/inject + 2-level SC1 grid barrier
 ; (overlapping W_up HBM loads) + HC up + mix (+ optional Q8_1 quant when cur_q8 != 0).
 ;
@@ -74,7 +74,7 @@ bits 64
 %define H8_INJ 72               ; inject data (v72..v75), stored before DS_READ H8_XB
 %define H8_XB  64               ; lo bf16 [4][16] (v64..v127)
 
-CDNA4_KERNEL_DESC 256, 128, 4608, 128, 64, 0x80
+CDNA4_KERNEL_DESC 256, 128, 4608, 132, 66, 0x80
 times (256 - 64) db 0
 
 %macro DPP4 1
@@ -84,20 +84,11 @@ times (256 - 64) db 0
     C4_VOP2_DPP          C4_RED_ADD_F32, V_F + 3, V_F + 3, V_F + 3, %1, 0xF, 0xF, 0
 %endmacro
 %macro PL4 1
-    C4_V_MOV_B32         V_A + 0, R_VSRC(V_F + 0)
-    C4_V_MOV_B32         V_A + 1, R_VSRC(V_F + 1)
-    C4_V_MOV_B32         V_A + 2, R_VSRC(V_F + 2)
-    C4_V_MOV_B32         V_A + 3, R_VSRC(V_F + 3)
-    C4_HAZ_DPP
-    %1                   V_A + 0, V_F + 0
-    %1                   V_A + 1, V_F + 1
-    %1                   V_A + 2, V_F + 2
-    %1                   V_A + 3, V_F + 3
-    C4_HAZ_DPP
-    C4_VOP2              C4_RED_ADD_F32, V_F + 0, R_VSRC(V_A + 0), V_F + 0
-    C4_VOP2              C4_RED_ADD_F32, V_F + 1, R_VSRC(V_A + 1), V_F + 1
-    C4_VOP2              C4_RED_ADD_F32, V_F + 2, R_VSRC(V_A + 2), V_F + 2
-    C4_VOP2              C4_RED_ADD_F32, V_F + 3, R_VSRC(V_A + 3), V_F + 3
+%assign %%row 0
+%rep 4
+    %1                   C4_RED_ADD_F32, (V_F + %%row), (V_A + %%row)
+%assign %%row (%%row + 1)
+%endrep
 %endmacro
 
 %macro H8_UP_TOK 1
@@ -110,7 +101,7 @@ times (256 - 64) db 0
 %rep 4
 %assign %%j 0
 %rep 4
-    C4_V_DOT2C_F32_BF16  (H8_I + %%j), R_VSRC(H8_WB + 4*%%j + %%k), (H8_XB + 16*%1 + 4*%%j + %%k)
+    C4_DOT2C_F32_BF16_X (H8_I + %%j), R_VSRC(H8_WB + 4*%%j + %%k), (H8_XB + 16*%1 + 4*%%j + %%k), 128, 129
 %assign %%j (%%j + 1)
 %endrep
 %assign %%k (%%k + 1)
@@ -140,7 +131,7 @@ times (256 - 64) db 0
     C4_V_RCP_F32         9, R_VSRC(9)
     C4_HAZ_TRANS
     C4_V_MUL_F32         8, R_VSRC(8), 9
-    C4_V_CVT_PK_BF16_F32 8, R_VSRC(8), R_VSRC(8)
+    C4_CVT_PK_BF16_F32_X 8, R_VSRC(8), R_VSRC(8), 128, 129
     C4_DS_WRITE_B16      H8_LOA, 8, H8_LDS_LOB + 512*%1
 %endmacro
 
@@ -350,7 +341,7 @@ times (256 - 64) db 0
     ; --- y -> bf16 (RNE) -> LDS (pack into v112..v115 -> LDS_XB) ---
 %assign _k 0
 %rep 4
-    C4_V_CVT_PK_BF16_F32 (V_XB + _k), R_VSRC(V_Y + 2*_k), R_VSRC(V_Y + 2*_k + 1)
+    C4_CVT_PK_BF16_F32_X (V_XB + _k), R_VSRC(V_Y + 2*_k), R_VSRC(V_Y + 2*_k + 1), 128, 129
 %assign _k (_k + 1)
 %endrep
     C4_V_LSHLREV_B32     V_T, R_IMM(4), 0
@@ -377,7 +368,7 @@ times (256 - 64) db 0
 %rep 16
 %assign _i 0
 %rep 4
-    C4_V_DOT2C_F32_BF16  (V_F + _i), R_VSRC(V_WB + 16*_i + _k), (V_XB + _k)
+    C4_DOT2C_F32_BF16_X (V_F + _i), R_VSRC(V_WB + 16*_i + _k), (V_XB + _k), 128, 129
 %assign _i (_i + 1)
 %endrep
 %assign _k (_k + 1)
@@ -388,8 +379,8 @@ times (256 - 64) db 0
     DPP4                 DPP_QUAD_PERM(2,3,0,1)
     DPP4                 DPP_ROW_HALF_MIRROR
     DPP4                 DPP_ROW_MIRROR
-    PL4                  C4_V_PERMLANE16_SWAP_B32
-    PL4                  C4_V_PERMLANE32_SWAP_B32
+    PL4                  C4_RED_PL16
+    PL4                  C4_RED_PL32
 
     C4_S_LSHL_B32        31, 28, R_IMM(2)
     C4_S_ADD_U32         31, 31, 29
@@ -415,7 +406,7 @@ times (256 - 64) db 0
     C4_V_MOV_B32         V_F5, R_IMM(0)
 %assign _k 0
 %rep 16
-    C4_V_DOT2C_F32_BF16  V_F5, R_VSRC(V_W5 + _k), (V_XB + _k)
+    C4_DOT2C_F32_BF16_X V_F5, R_VSRC(V_W5 + _k), (V_XB + _k), 128, 129
 %assign _k (_k + 1)
 %endrep
     C4_HAZ_DOT
@@ -707,7 +698,7 @@ times (256 - 64) db 0
 %endrep
 %assign _t 0
 %rep 4
-    C4_V_PERMLANE16_SWAP_B32 (H8_G + _t), (H8_B2 + _t)
+    C4_PERMLANE16_SWAP_X (H8_G + _t), (H8_B2 + _t), 128, 129, 64
 %assign _t (_t + 1)
 %endrep
     C4_HAZ_DPP

@@ -1,25 +1,23 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_bf16_b4_m3.asm - CDNA4 (gfx950) Native B=4 Register-
-; Resident-X PIPE=3 v_dot2c BF16 GEMV for ssm_out (X_BF16=1) & Attn O (X_BF16=0),
+; qwen4/kernels/k_gemv_bf16_b4_m3.asm - CDNA3 (gfx942) Native B=4 Register-
+; Resident-X PIPE=3 packed f32 FMA BF16 GEMV for ssm_out (X_BF16=1) & Attn O (X_BF16=0),
 ; M = 2048, K = 4096, B = 1..4!
 ;
-; Native B=4 upgrade (replaces BFX_B4 6.28 us AND beats MFMA 4.78 us!):
-;   1. Register-resident B=4 X fits in ONLY 16 VGPRs (v32..v47): ZERO W-LDS
-;      staging, ZERO K-loop barriers, 100% compute utilization on B=4!
-;   2. SK2=1 (default, fused residual Y += W@X via same-XCD global_atomic_add_f32):
-;      - 256 WGs = 128 row-tiles (16 rows/tile = 4 RG=4 groups) x 2 K-halves
-;        (K=0..2047 & K=2048..4095) paired on the SAME XCD (zero cross-XCD
-;        L2 atomic traffic!).
+; Native B=4 projection:
+;   1. Packed X fits in 16 VGPRs (v32..v47); no W-LDS staging or K-loop barriers.
+;   2. SK2=1 (default, Y += W@X via global_atomic_add_f32):
+;      - 256 WGs = 128 row tiles of 16 rows x 2 K halves. Workgroups paired
+;        by bit 3 of tgid share an XCC when XCC_ID = tgid & 7. Launch complete
+;        groups of 16 WGs so every tile has both K halves.
 ;      - PIPE=3 cold-HBM W prefetch overlapped with X load (+ FP32->BF16 cvt!).
-;      - NVGPR = 96 (5 WGs/CU), LDS = 1,280 B (52x smaller than MFMA's 67,584 B!),
-;        ONLY 1 s_barrier per tile!
+;      - NVGPR = 96, LDS = 1,280 B.
 ;   3. SK2=0 (overwrite mode Y = W@X, zero atomics):
 ;      - 256 WGs x 8 rows/tile, runs both K-halves into 1,280 B LDS, 1 s_barrier,
 ;        coalesced global_store_dword!
 ;
 ; Compile-time parameters:
 ;   -DX_BF16=1|0    (1: BF16 X [default, GDN ssm_out]; 0: FP32 X [Attn O])
-;   -DSK2=1|0       (1: same-XCD split-K2 atomic residual add [default]; 0: overwrite)
+;   -DSK2=1|0       (1: split-K2 atomic residual add [default]; 0: overwrite)
 ;   -DPAR_ATOM=0|1  (accepted for CLI compatibility; 4-wave parallel atomic always active!)
 ;   -DW_CPOL=2|0    (2: CPOL_NT [default]; 0: cached)
 ;
@@ -34,14 +32,14 @@
 ;   +0x2C u32 ldx         bytes between tokens in X (8192 BF16 / 16384 FP32)
 ;   +0x30 u32 ldy         bytes between tokens in Y (M * 4)
 ;   +0x34..+0x3F          unused (0)
-;   +0x40 u32 n_wg        grid_x / 256 (256 for 1 WG/CU; must be even & >=16 for SK2=1)
+;   +0x40 u32 n_wg        grid_x / 256 (positive multiple of 16 for SK2=1)
 ;   +0x44..+0x5F          unused (0)
 ;
 ; Launch: grid_x = n_wg * 256 (256 * 256 = 65536), block_x = 256, lds = 1280 B.
 ; ============================================================================
 bits 64
 %include "cdna3_gfx942.inc"
-%include "c4_extra_bf16.inc"
+%include "bf16_gemv.inc"
 
 %macro C4_GLOBAL_ATOMIC_ADD_F32 5       ; vaddr, vdata, saddr, offset, cpol
     C4_GLOBAL 0x4D, 0, %1, %2, %3, %4, %5
@@ -123,57 +121,7 @@ times (256 - 64) db 0
 %endmacro
 
 %macro COMPUTE_W4 1
-%assign %%d 0
-%rep 4
-  %assign %%t 0
-  %rep 4
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 4 + 0), R_VSRC(%1 + 0  + %%d), (V_X + %%t * 4 + %%d)
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 4 + 1), R_VSRC(%1 + 4  + %%d), (V_X + %%t * 4 + %%d)
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 4 + 2), R_VSRC(%1 + 8  + %%d), (V_X + %%t * 4 + %%d)
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 4 + 3), R_VSRC(%1 + 12 + %%d), (V_X + %%t * 4 + %%d)
-  %assign %%t (%%t + 1)
-  %endrep
-%assign %%d (%%d + 1)
-%endrep
-%endmacro
-
-%macro REDUCE16 0
-    C4_HAZ_DOT
-%assign %%i 0
-%rep 8
-    C4_V_PERMLANE32_SWAP_B32 (V_ACC + %%i), (V_ACC + %%i + 8)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 8
-    C4_V_ADD_F32         (V_ACC + %%i), R_VSRC(V_ACC + %%i), (V_ACC + %%i + 8)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 (V_ACC + %%i), (V_ACC + %%i + 4)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 4
-    C4_V_ADD_F32         (V_ACC + %%i), R_VSRC(V_ACC + %%i), (V_ACC + %%i + 4)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 0, V_ACC + 0, DPP_ROW_ROR(8), 0xF, 0x3, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 1, V_ACC + 1, V_ACC + 1, DPP_ROW_ROR(8), 0xF, 0x3, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 2, V_ACC + 2, DPP_ROW_ROR(8), 0xF, 0xC, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 1, V_ACC + 3, V_ACC + 3, DPP_ROW_ROR(8), 0xF, 0xC, 0
-    C4_HAZ_DPP
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 0, V_ACC + 0, DPP_ROW_ROR(12), 0xF, 0x5, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 1, V_ACC + 1, DPP_ROW_ROR(4),  0xF, 0xA, 0
-    C4_HAZ_DPP
-    C4_V_ADD_F32_DPP     V_ACC, V_ACC, V_ACC, DPP_QUAD_PERM(1,0,3,2)
-    C4_HAZ_DPP
-    C4_V_ADD_F32_DPP     V_ACC, V_ACC, V_ACC, DPP_QUAD_PERM(2,3,0,1)
+    BF16_GEMV_TILE       %1, 4, 1
 %endmacro
 
 %macro STORE_LDS 0
@@ -206,10 +154,10 @@ times (256 - 64) db 0
 %endmacro
 
 %macro CVT_X_TOK 2
-    C4_V_CVT_PK_BF16_F32 (%1 + 0), R_VSRC(%2 + 0), R_VSRC(%2 + 1)
-    C4_V_CVT_PK_BF16_F32 (%1 + 1), R_VSRC(%2 + 2), R_VSRC(%2 + 3)
-    C4_V_CVT_PK_BF16_F32 (%1 + 2), R_VSRC(%2 + 4), R_VSRC(%2 + 5)
-    C4_V_CVT_PK_BF16_F32 (%1 + 3), R_VSRC(%2 + 6), R_VSRC(%2 + 7)
+    C4_CVT_PK_BF16_F32_X (%1 + 0), R_VSRC(%2 + 0), R_VSRC(%2 + 1), 14, 15
+    C4_CVT_PK_BF16_F32_X (%1 + 1), R_VSRC(%2 + 2), R_VSRC(%2 + 3), 14, 15
+    C4_CVT_PK_BF16_F32_X (%1 + 2), R_VSRC(%2 + 4), R_VSRC(%2 + 5), 14, 15
+    C4_CVT_PK_BF16_F32_X (%1 + 3), R_VSRC(%2 + 6), R_VSRC(%2 + 7), 14, 15
 %endmacro
 
 ; ============================================================================
@@ -243,7 +191,7 @@ times (256 - 64) db 0
 
 %if SK2
 ; ============================================================================
-; SK2 = 1: Same-XCD split-K2 (K=0..2047 & K=2048..4095), atomic residual add!
+; SK2 = 1: Split-K2 (K=0..2047 & K=2048..4095), atomic residual add!
 ; ============================================================================
     ; tgid = pair*16 + k_half*8 + xcd -> k_half=(tgid>>3)&1, tile0=((tgid>>4)<<3)|(tgid&7)
     C4_S_LSHR_B32        29, 2, R_IMM(3)

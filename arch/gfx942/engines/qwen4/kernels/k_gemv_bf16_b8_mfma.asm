@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_bf16_b8_mfma.asm - CDNA4 (gfx950) 1024B-Contiguous-Row
+; qwen4/kernels/k_gemv_bf16_b8_mfma.asm - CDNA3 (gfx942) 1024B-Contiguous-Row
 ; Zero-Barrier-X BF16 MFMA GEMV + Zero-Tail 2/4-Row Fused M2, B = 1..8.
 ;
 ; Drop-in 96 B kernarg ABI replacement for k_gemv_bf16_b8_v2.asm!
@@ -17,7 +17,7 @@
 ;   4. HALF-BLOCK OVERLAPPED W STAGING + 3-DEEP LDS-READ MFMA PIPELINE:
 ;      Stages rows 0..7 as soon as they arrive (vmcnt(24)) and immediately
 ;      prefetches Block 2 rows 32..39, feeding 3-deep V_WA0/1/2 into MFMA!
-;   5. SINGLE-BARRIER PARALLEL EPILOGUE + ZERO-TAIL 2/4-ROW FUSED M2:
+;   5. PARALLEL EPILOGUE + ZERO-TAIL 2/4-ROW FUSED M2:
 ;      Disjoint LDS_EPI -> ONLY ONE s_barrier in the entire kernel!
 ;      Distributes ssm_ba (M2=64) as 2 rows/WG across WGs 0..31 (or 4 rows/WG
 ;      across WGs 0..15), reduced by Wave 3 in PARALLEL with M1 Blocks 0..2!
@@ -41,7 +41,7 @@
 ;   +0x48 u64 Y2          +0x50 u64 W2          +0x58 u32 ldy2        +0x5C u32 y2_h1
 ; ============================================================================
 bits 64
-%include "pf_extra.inc"
+%include "bf16_mfma.inc"
 
 %ifndef KSPLIT
 %define KSPLIT 4
@@ -78,11 +78,11 @@ bits 64
 %if HALF_BLK
   %define BLK_ROWS   8
   %define TILE_M     8
-  %define W_SLICE    (8 * 1040)         ; 8,320 B/wave (also fits 8 tokens x 1040 B X!)
+  %define W_SLICE    (8 * ROW_STRIDE)
 %else
   %define BLK_ROWS   16
   %define TILE_M     (16 * RB)
-  %define W_SLICE    (16 * 1040)        ; 16,640 B/wave (zero bank conflicts!)
+  %define W_SLICE    (16 * ROW_STRIDE)
 %endif
 
 %if (RB == 3) && (KSPLIT == 4)
@@ -102,9 +102,9 @@ bits 64
   %define EPI_BLKS    RB
 %endif
 
-%define LDS_W_END   (KSPLIT * W_SLICE)
 %define EPI_BLK_SZ  (KSPLIT * 1024)
-%define LDS_SZ      (LDS_W_END + EPI_BLKS * EPI_BLK_SZ)
+%define LDS_SZ      (KSPLIT * W_SLICE)
+%define LDS_EPI     (LDS_SZ - EPI_BLKS * EPI_BLK_SZ)
 
 ; ---- VGPR allocation ----
 %define V_LANE      0
@@ -201,14 +201,6 @@ times (256 - 64) db 0
 %endmacro
 
 ; ---- Stage %2 rows starting at row_offset %3 from %1 into wave-private LDS ----
-%macro STAGE_W_PART 3                   ; src_vreg, nrows, row_off
-%assign %%j 0
-%rep %2
-    C4_DS_WRITE_B128     V_WLDS_W, (%1 + 4 * %%j), ((%3 + %%j) * 1040)
-%assign %%j (%%j + 1)
-%endrep
-%endmacro
-
 ; ---- ZERO-MUL fast 16-load X issue for n_tok == 8 (with general fallback for n_tok < 8) ----
 ; Param %1 = x_base_sreg_pair (e.g. 8 for s[8:9] or 40 for s[40:41])
 %macro ISSUE_X_16_BASE 1
@@ -272,23 +264,23 @@ times (256 - 64) db 0
     C4_S_WAITCNT_VMCNT   ((%1) + 8)
 %assign %%t 0
 %rep 4
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 0), R_VSRC(V_X + 8 * %%t + 0), R_VSRC(V_X + 8 * %%t + 1)
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 1), R_VSRC(V_X + 8 * %%t + 2), R_VSRC(V_X + 8 * %%t + 3)
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 2), R_VSRC(V_X + 8 * %%t + 4), R_VSRC(V_X + 8 * %%t + 5)
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 3), R_VSRC(V_X + 8 * %%t + 6), R_VSRC(V_X + 8 * %%t + 7)
-    C4_DS_WRITE_B64      V_XLDS_W, (V_X + 4 * %%t + 0), (%%t * 1040 + 0)
-    C4_DS_WRITE_B64      V_XLDS_W, (V_X + 4 * %%t + 2), (%%t * 1040 + 512)
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 0), R_VSRC(V_X + 8 * %%t + 0), R_VSRC(V_X + 8 * %%t + 1), 10, 11
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 1), R_VSRC(V_X + 8 * %%t + 2), R_VSRC(V_X + 8 * %%t + 3), 10, 11
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 2), R_VSRC(V_X + 8 * %%t + 4), R_VSRC(V_X + 8 * %%t + 5), 10, 11
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 3), R_VSRC(V_X + 8 * %%t + 6), R_VSRC(V_X + 8 * %%t + 7), 10, 11
+    C4_DS_WRITE_B64      V_XLDS_W, (V_X + 4 * %%t + 0), (%%t * ROW_STRIDE + 0)
+    C4_DS_WRITE_B64      V_XLDS_W, (V_X + 4 * %%t + 2), (%%t * ROW_STRIDE + 512)
 %assign %%t (%%t + 1)
 %endrep
     C4_S_WAITCNT_VMCNT   (%1)
 %assign %%t 4
 %rep 4
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 0), R_VSRC(V_X + 8 * %%t + 0), R_VSRC(V_X + 8 * %%t + 1)
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 1), R_VSRC(V_X + 8 * %%t + 2), R_VSRC(V_X + 8 * %%t + 3)
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 2), R_VSRC(V_X + 8 * %%t + 4), R_VSRC(V_X + 8 * %%t + 5)
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 3), R_VSRC(V_X + 8 * %%t + 6), R_VSRC(V_X + 8 * %%t + 7)
-    C4_DS_WRITE_B64      V_XLDS_W, (V_X + 4 * %%t + 0), (%%t * 1040 + 0)
-    C4_DS_WRITE_B64      V_XLDS_W, (V_X + 4 * %%t + 2), (%%t * 1040 + 512)
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 0), R_VSRC(V_X + 8 * %%t + 0), R_VSRC(V_X + 8 * %%t + 1), 10, 11
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 1), R_VSRC(V_X + 8 * %%t + 2), R_VSRC(V_X + 8 * %%t + 3), 10, 11
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 2), R_VSRC(V_X + 8 * %%t + 4), R_VSRC(V_X + 8 * %%t + 5), 10, 11
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 3), R_VSRC(V_X + 8 * %%t + 6), R_VSRC(V_X + 8 * %%t + 7), 10, 11
+    C4_DS_WRITE_B64      V_XLDS_W, (V_X + 4 * %%t + 0), (%%t * ROW_STRIDE + 0)
+    C4_DS_WRITE_B64      V_XLDS_W, (V_X + 4 * %%t + 2), (%%t * ROW_STRIDE + 512)
 %assign %%t (%%t + 1)
 %endrep
     C4_S_WAITCNT_LGKMCNT 0
@@ -298,34 +290,6 @@ times (256 - 64) db 0
 %assign %%s (%%s + 1)
 %endrep
     C4_S_WAITCNT_LGKMCNT 0
-%endmacro
-
-; ---- 3-deep LDS-read pipelined MFMA_16STEPS ----
-%macro MFMA_16STEPS 1
-    C4_S_WAITCNT_LGKMCNT 0
-    C4_DS_READ_B128      V_WA0, V_WLDS_R, 0
-    C4_DS_READ_B128      V_WA1, V_WLDS_R, 64
-    C4_DS_READ_B128      V_WA2, V_WLDS_R, 128
-%assign %%s 0
-%rep 13
-    C4_S_WAITCNT_LGKMCNT 2
-  %if (%%s % 3) == 0
-    %define %%WA V_WA0
-  %elif (%%s % 3) == 1
-    %define %%WA V_WA1
-  %else
-    %define %%WA V_WA2
-  %endif
-    C4_V_MFMA_F32_16X16X32_BF16 (%1), R_VSRC(%%WA), R_VSRC(V_X + 4 * %%s), R_VSRC(%1)
-    C4_DS_READ_B128      %%WA, V_WLDS_R, ((%%s + 3) * 64)
-%assign %%s (%%s + 1)
-%endrep
-    C4_S_WAITCNT_LGKMCNT 2
-    C4_V_MFMA_F32_16X16X32_BF16 (%1), R_VSRC(V_WA1), R_VSRC(V_X + 52), R_VSRC(%1)
-    C4_S_WAITCNT_LGKMCNT 1
-    C4_V_MFMA_F32_16X16X32_BF16 (%1), R_VSRC(V_WA2), R_VSRC(V_X + 56), R_VSRC(%1)
-    C4_S_WAITCNT_LGKMCNT 0
-    C4_V_MFMA_F32_16X16X32_BF16 (%1), R_VSRC(V_WA0), R_VSRC(V_X + 60), R_VSRC(%1)
 %endmacro
 
 %macro REDUCE_KS_F4 0
@@ -425,7 +389,7 @@ times (256 - 64) db 0
     C4_V_AND_B32         V_R, R_IMM(15), V_LANE
     C4_V_LSHRREV_B32     V_G, R_IMM(4), V_LANE
     C4_S_MUL_I32_LIT     52, 28, W_SLICE
-    C4_S_MOV_B32_LIT     53, 1040
+    C4_S_MOV_B32_LIT     53, ROW_STRIDE
     C4_V_ADD_U32         V_WLDS_W, 52, V_LOFF
     C4_V_LSHLREV_B32     V_XLDS_W, R_IMM(3), V_LANE
     C4_V_ADD_U32         V_XLDS_W, 52, V_XLDS_W
@@ -438,6 +402,7 @@ times (256 - 64) db 0
     C4_V_LSHLREV_B32     (V_TMP + 0), R_IMM(4), V_G
     C4_V_ADD_U32         V_WLDS_R, R_VSRC(V_WLDS_R), (V_TMP + 0)
     C4_V_ADD_U32         V_WLDS_R, 52, V_WLDS_R
+    SWIZZLE_W_READ
 
     C4_S_SUB_U32         54, 14, R_IMM(1)
     PF_V_MIN_U32         (V_TMP + 1), 54, V_R
@@ -615,13 +580,13 @@ times (256 - 64) db 0
 %endif
 
 .epi_start:
-    PF_HAZ_MFMA
+    BEGIN_SPLIT_K_REDUCTION
 
     ; ========================================================================
-    ; SINGLE-BARRIER parallel multi-wave epilogue at LDS_W_END!
+    ; parallel multi-wave epilogue at LDS_EPI!
     ; ========================================================================
     C4_S_LSHL_B32        52, 28, R_IMM(10)
-    C4_S_ADD_U32_LIT     52, 52, LDS_W_END
+    C4_S_ADD_U32_LIT     52, 52, LDS_EPI
     C4_V_ADD_U32         (V_TMP + 0), 52, V_LOFF
 %assign _b 0
 %rep RB
@@ -642,7 +607,7 @@ times (256 - 64) db 0
     C4_S_CBRANCH_SCC1    .epi_m1_reduce
     C4_S_CMP_EQ_U32      46, R_IMM(0)
     C4_S_CBRANCH_SCC1    .next_tile
-    C4_S_MOV_B32_LIT     52, (LDS_W_END + 3 * EPI_BLK_SZ)
+    C4_S_MOV_B32_LIT     52, (LDS_EPI + 3 * EPI_BLK_SZ)
     C4_V_ADD_U32         (V_TMP + 0), 52, V_LOFF
 %assign _w 0
 %rep KSPLIT
@@ -695,7 +660,7 @@ times (256 - 64) db 0
 %endif
 
     C4_S_MUL_I32_LIT     52, 28, EPI_BLK_SZ
-    C4_S_ADD_U32_LIT     52, 52, LDS_W_END
+    C4_S_ADD_U32_LIT     52, 52, LDS_EPI
     C4_V_ADD_U32         (V_TMP + 0), 52, V_LOFF
 %assign _w 0
 %rep KSPLIT
@@ -781,16 +746,16 @@ times (256 - 64) db 0
     STAGE_W_PART         V_W0, BLK_ROWS, 0
 %endif
     MFMA_16STEPS         (V_ACC + 0)
-    PF_HAZ_MFMA
+    BEGIN_SPLIT_K_REDUCTION
     C4_S_LSHL_B32        52, 28, R_IMM(10)
-    C4_S_ADD_U32_LIT     52, 52, LDS_W_END
+    C4_S_ADD_U32_LIT     52, 52, LDS_EPI
     C4_V_ADD_U32         (V_TMP + 0), 52, V_LOFF
     C4_DS_WRITE_B128     (V_TMP + 0), (V_ACC + 0), 0
     C4_S_WAITCNT_LGKMCNT 0
     C4_S_BARRIER
     C4_S_CMP_EQ_U32      28, R_IMM(0)
     C4_S_CBRANCH_SCC0    .m2_next
-    C4_S_MOV_B32_LIT     52, LDS_W_END
+    C4_S_MOV_B32_LIT     52, LDS_EPI
     C4_V_ADD_U32         (V_TMP + 0), 52, V_LOFF
 %assign _w 0
 %rep KSPLIT

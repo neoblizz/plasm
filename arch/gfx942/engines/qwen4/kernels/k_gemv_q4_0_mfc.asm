@@ -1,27 +1,24 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_q4_0_mfc.asm - CDNA4 (gfx950) N_SEQ Q4_0 x Q8_1 GEMV with
+; qwen4/kernels/k_gemv_q4_0_mfc.asm - CDNA3 (gfx942) N_SEQ Q4_0 x Q8_1 GEMV with
 ; v_mfma_i32_16x16x32_i8 for small M (few row blocks): chunk-parallel variant of
 ; k_gemv_q4_0_mf (same math, same output bits as k_gemv_q4_0_b4_lx -DBN).
 ; WG = 16 rows x 16 tokens; wave w = chunk c = w & 3 of half h = w >> 2 (4 waves
-; for K = 2048, 8 for K = 4096). Each wave copies x and W of its chunk to its own
-; LDS area, runs the 16 MFMA iterations (tree levels 0..3), and writes its chunk
-; result to LDS; wave 0 builds levels 4 and 5 (c ^ 1, then c ^ 2), adds the
+; for K = 2048, 8 for K = 4096). x and its scales stay in VGPRs. Each wave
+; stages W in LDS, runs the 16 MFMA iterations (tree levels 0..3), and replaces
+; its W with the chunk result. Wave 0 builds levels 4 and 5, adds the
 ; halves (half 1 + half 0) and stores.
 ;
 ; Kernarg (= k_gemv_q4_0_mf): +0x00 u64 y, +0x08 u64 W_q4_0, +0x10 u64 x_q8_1,
 ;   +0x18 u32 M, +0x1C u32 K, +0x20 u32 y_stride, +0x24 u32 x_stride,
 ;   +0x28 u32 log2 T: T token tiles of 16 per row tile of 16 rows.
 ; Launch: block_x = 128 K / 1024 (256 / 512), grid_x = ceil(M / 128) * 8 * T * block_x,
-;   lds = K / 512 * WSZ (66048 / 132096).
+;   lds = K / 512 * WSZ (22528 / 45056).
 ; ============================================================================
 bits 64
 %include "cdna3_gfx942.inc"
 %include "c4_extra_gpuloop.inc"
 
-%define JST     680             ; LDS x of the chunk: [j][tok] 40 B, j stride 16 x 40 + 40 (banks)
-%define XCS     (16 * JST)
-%define WVB     5632            ; W qs [j][row] 16 B (j stride 272) + d_w [j][row] f32 (j stride 80)
-%define WSZ     (XCS + WVB)     ; LDS per wave
+%define WSZ     5632            ; per wave: W qs [j][row] stride 272, d_w [j][row] stride 80
 
 %macro MFMA_I32_16X16X32_I8 4   ; vdst, src0, src1, src2 (9-bit operands)
     dd (0xD3D70000 | ((%1) & 0xFF))
@@ -33,18 +30,13 @@ bits 64
 
 %define V_WQW   1               ; LDS W qs write: WQL + 272 (l & 15) + 16 (l >> 4)
 %define V_AQ    2               ; LDS W qs read (A operand): WQL + 16 p + 4 g
-%define V_XQ    4               ; LDS x qs: base + p * 40 + 8 + 4 g (+ 16: hi elements)
-%define V_XD    5               ; LDS x d, s: base + p * 40
+%define V_XQ    4               ; global x qs byte address (2)
 %define V_DWR   6               ; LDS d_w read: DWL + 16 g
 %define V_DWW   7               ; LDS d_w write: DWL + 80 (l & 15) + 4 (l >> 4)
-%define V_CG0   8               ; x copy: global offset of piece 0 / 1 in the chunk
-%define V_CG1   9
-%define V_CL0   10              ; x copy: LDS address of piece 0 / 1
-%define V_CL1   11
+%define V_XD    8               ; global x d, s byte address (2)
 %define V_T     12              ; 4 temps
 %define V_WQ    16              ; W block j: 2 VGPRs (A operand)
-%define V_QB    48              ; x qs (B operand), 2 buffers x 2
-%define V_SC    52              ; 2 buffers x (dx, s, 4 d_w)
+%define V_DW    48              ; 2 buffers x 4 d_w
 %define V_D     64              ; MFMA results, 2 buffers x 4
 %define V_S     72              ; tree levels 0..4 (4 each)
 %define V_L4    92
@@ -54,25 +46,19 @@ bits 64
 %define V_WA    106             ; W vaddr of row 4 i + (l >> 4), block 4 (l & 15) + chunk (4)
 %define V_WR    110             ; W qs (4 x 4)
 %define V_WDR   126             ; W d (4)
-%define V_XS    130             ; x staging: 8 tokens x 2 pieces x 2
-%define NVGPR   162
+%define V_XS    130             ; 16 blocks x (qs lo, qs hi, dx, sx)
+%define NVGPR   (V_XS + 4 * 16)
 
-CDNA4_KERNEL_DESC 256, 56, 4 * WSZ, NVGPR, 72, 0x80
+CDNA4_KERNEL_DESC 256, 56, 4 * WSZ, NVGPR, 52, 0x80
 times (256 - 64) db 0
 
-%macro READ_QB 2                ; block j, buffer
-    C4_DS_READ_B32       (V_QB + 2 * (%2)), V_XQ, ((%1) * JST)
-    C4_DS_READ_B32       (V_QB + 2 * (%2) + 1), V_XQ, ((%1) * JST + 16)
-%endmacro
-%macro READ_SC 2                ; block j, buffer
-    C4_DS_READ_B64       (V_SC + 6 * (%2)), V_XD, ((%1) * JST)
-    C4_DS_READ_B128      (V_SC + 6 * (%2) + 2), V_DWR, ((%1) * 80)
-%endmacro
+%define JOF(i) ((((i) & 1) << 3) | (((i) & 2) << 1) | (((i) & 4) >> 1) | (((i) & 8) >> 3))
 
 ; ---- scale the MFMA results of iteration %1 (buffer %1 & 1), then the tree ----
 %macro SCALE_TREE 1
 %assign _b ((%1) & 1)
-%assign _sc (V_SC + 6 * _b)
+%assign _sc (V_XS + 4 * JOF(%1) + 2)
+%assign _dw (V_DW + 4 * _b)
 %assign _dd (V_D + 4 * _b)
 %assign _t 0                    ; trailing ones of i
 %assign _x (%1)
@@ -102,7 +88,7 @@ times (256 - 64) db 0
 %endrep
 %assign _e 0
 %rep 4
-    C4_V_MUL_F32         (_dst + _e), R_VSRC(_sc + 2 + _e), (_dst + _e)
+    C4_V_MUL_F32         (_dst + _e), R_VSRC(_dw + _e), (_dst + _e)
 %assign _e (_e + 1)
 %endrep
 %assign _l 0
@@ -128,30 +114,16 @@ times (256 - 64) db 0
 
 ; ---- the 16 iterations of a chunk ----
 %macro CHUNK_ITERS 0
-    READ_QB              0, 0
 %assign _i 0
 %rep 16
-%assign _j (((_i & 1) << 3) | ((_i & 2) << 1) | ((_i & 4) >> 1) | ((_i & 8) >> 3))
+%assign _j JOF(_i)
 %assign _b (_i & 1)
-%if _i == 0
-    C4_S_WAITCNT_LGKMCNT 0
-%else
-    C4_S_WAITCNT_LGKMCNT 2
-%endif
-    MFMA_I32_16X16X32_I8 (V_D + 4 * _b), R_VSRC(V_WQ + 2 * _j), R_VSRC(V_QB + 2 * _b), R_IMM(0)
-%if _i < 15
-%assign _jn ((((_i + 1) & 1) << 3) | (((_i + 1) & 2) << 1) | (((_i + 1) & 4) >> 1) | (((_i + 1) & 8) >> 3))
-    READ_QB              _jn, (1 - _b)
-%endif
-    READ_SC              _j, _b
+    MFMA_I32_16X16X32_I8 (V_D + 4 * _b), R_VSRC(V_WQ + 2 * _j), R_VSRC(V_XS + 4 * _j), R_IMM(0)
+    C4_DS_READ_B128      (V_DW + 4 * _b), V_DWR, (80 * _j)
 %if _i > 0
-%if _i < 15
-    C4_S_WAITCNT_LGKMCNT 4
-%else
-    C4_S_WAITCNT_LGKMCNT 2
-%endif
+    C4_S_WAITCNT_LGKMCNT 1
     C4_S_NOP             7
-    C4_S_NOP             3
+    C4_S_NOP             7
     SCALE_TREE           (_i - 1)
 %endif
 %assign _i (_i + 1)
@@ -216,13 +188,19 @@ times (256 - 64) db 0
     C4_V_ADD_U32         (V_WA + _i), R_VSRC(V_T + 3), V_T + 2
 %assign _i (_i + 1)
 %endrep
-    C4_S_MUL_I32_LIT     23, 48, WSZ                ; LDS base of the wave
-    C4_V_MUL_LO_U32      V_XD, R_VSRC(V_T), R_IMM(40)
-    C4_V_ADD_U32         V_XD, 23, V_XD
+    ; x: lane (g,p) reads d,s and qs words g,g+4 of token p at block 64 h + c + 4 j.
+    C4_V_MUL_LO_U32      V_XD, R_VSRC(V_T), 25
+    C4_V_MUL_HI_U32      V_XD + 1, R_VSRC(V_T), 25
+    C4_V_ADD_CO_U32      V_XD, 36, V_XD
+    C4_V_ADDC_CO_U32     V_XD + 1, R_IMM(0), V_XD + 1
+    C4_V_MOV_B32         V_T + 3, 9
+    C4_V_ADD_CO_U32      V_XD, 8, V_XD
+    C4_V_ADDC_CO_U32     V_XD + 1, R_VSRC(V_T + 3), V_XD + 1
     C4_V_LSHLREV_B32     V_T + 3, R_IMM(2), V_T + 1
-    C4_V_ADD_U32         V_XQ, R_VSRC(V_XD), V_T + 3
-    C4_V_ADD_U32         V_XQ, R_IMM(8), V_XQ       ; base + p * 40 + 8 + 4 g
-    C4_S_ADD_U32_LIT     26, 23, XCS                ; WQL
+    C4_V_ADD_U32         V_T + 3, R_IMM(8), V_T + 3
+    C4_V_ADD_CO_U32      V_XQ, R_VSRC(V_XD), V_T + 3
+    C4_V_ADDC_CO_U32     V_XQ + 1, R_IMM(0), V_XD + 1
+    C4_S_MUL_I32_LIT     26, 48, WSZ                ; WQL
     C4_S_MOV_B32_LIT     27, 272
     C4_V_MUL_LO_U32      V_WQW, R_VSRC(V_T), 27
     C4_V_LSHLREV_B32     V_T + 3, R_IMM(4), V_T + 1
@@ -239,64 +217,23 @@ times (256 - 64) db 0
     C4_V_ADD_U32         V_DWW, 27, V_DWW           ; DWL + 80 (l & 15) + 4 (l >> 4)
     C4_V_LSHLREV_B32     V_DWR, R_IMM(4), V_T + 1
     C4_V_ADD_U32         V_DWR, 27, V_DWR           ; DWL + 16 g
-    ; x copy pieces q = lane, lane + 64 (< 80): j = q / 5 = (205 q) >> 10, o = 8 (q - 5 j)
-%assign _q 0
-%rep 2
-    C4_V_ADD_U32         V_T, R_IMM(64 * _q), 0     ; q
-    C4_S_MOV_B32_LIT     26, 205
-    C4_V_MUL_LO_U32      V_T + 1, R_VSRC(V_T), 26
-    C4_V_LSHRREV_B32     V_T + 1, R_IMM(10), V_T + 1    ; j
-    C4_V_MUL_LO_U32      V_T + 2, R_VSRC(V_T + 1), R_IMM(5)
-    C4_V_SUB_U32         V_T + 2, R_VSRC(V_T), V_T + 2  ; q - 5 j
-    C4_V_LSHLREV_B32     V_T + 2, R_IMM(3), V_T + 2     ; o
-    C4_S_MOV_B32_LIT     26, 160
-    C4_V_MUL_LO_U32      V_T + 3, R_VSRC(V_T + 1), 26
-    C4_V_ADD_U32         V_T + 3, R_VSRC(V_T + 3), V_T + 2
-    C4_V_ADD_U32         (V_CG0 + _q), 36, V_T + 3
-    C4_S_MOV_B32_LIT     26, JST
-    C4_V_MUL_LO_U32      V_T + 3, R_VSRC(V_T + 1), 26
-    C4_V_ADD_U32         V_T + 3, R_VSRC(V_T + 3), V_T + 2
-    C4_V_ADD_U32         (V_CL0 + _q), 23, V_T + 3
-%assign _q (_q + 1)
-%endrep
     C4_S_MOV_B32_LIT     22, 0x0F0F0F0F
-    C4_S_MOV_B32_LIT     28, 0xFFFF                 ; s[28:29] = lanes 0..15
-    C4_S_MOV_B32         29, R_IMM(0)
     C4_S_MOV_B64         32, S_EXEC
 
-    ; ---- loads: W of the chunk (4 rows per load, 16 blocks), x of the chunk in 2 x 8 tokens ----
 %assign _i 0
 %rep 4
     C4_GLOBAL_LOAD_DWORDX4 (V_WR + 4 * _i), (V_WA + _i), 6, 0, 0
     C4_GLOBAL_LOAD_USHORT  (V_WDR + _i), (V_WA + _i), 6, -2, 0
 %assign _i (_i + 1)
 %endrep
-    C4_S_MOV_B32         16, 8
-    C4_S_MOV_B32         17, 9
-%assign _bt 0
-%rep 2
-%assign _k 0
-%rep 8
-    C4_S_MOV_B32         (52 + 2 * _k), 16
-    C4_S_MOV_B32         (53 + 2 * _k), 17
-    C4_S_ADD_U32         16, 16, 25
-    C4_S_ADDC_U32        17, 17, R_IMM(0)
-%assign _k (_k + 1)
+%assign _j 0
+%rep 16
+    C4_GLOBAL_LOAD_DWORD   (V_XS + 4 * _j), V_XQ, 0x7F, (160 * _j), 0
+    C4_GLOBAL_LOAD_DWORD   (V_XS + 4 * _j + 1), V_XQ, 0x7F, (160 * _j + 16), 0
+    C4_GLOBAL_LOAD_DWORDX2 (V_XS + 4 * _j + 2), V_XD, 0x7F, (160 * _j), 0
+%assign _j (_j + 1)
 %endrep
-%assign _k 0
-%rep 8
-    C4_GLOBAL_LOAD_DWORDX2 (V_XS + 4 * _k), V_CG0, (52 + 2 * _k), 0, 0
-%assign _k (_k + 1)
-%endrep
-    C4_S_MOV_B64         S_EXEC, 28
-%assign _k 0
-%rep 8
-    C4_GLOBAL_LOAD_DWORDX2 (V_XS + 4 * _k + 2), V_CG1, (52 + 2 * _k), 0, 0
-%assign _k (_k + 1)
-%endrep
-    C4_S_MOV_B64         S_EXEC, 32
-    C4_S_WAITCNT_VMCNT   0
-%if _bt == 0
+    C4_S_WAITCNT_VMCNT   48
 %assign _i 0
 %rep 4
     C4_DS_WRITE_B128     V_WQW, (V_WR + 4 * _i), (64 * _i)
@@ -307,24 +244,6 @@ times (256 - 64) db 0
 %rep 4
     C4_DS_WRITE_B32      V_DWW, (V_WDR + _i), (16 * _i)
 %assign _i (_i + 1)
-%endrep
-%endif
-%assign _k 0
-%rep 8
-    C4_DS_WRITE_B64      V_CL0, (V_XS + 4 * _k), (40 * (8 * _bt + _k))
-%assign _k (_k + 1)
-%endrep
-    C4_S_MOV_B64         S_EXEC, 28
-%assign _k 0
-%rep 8
-    C4_DS_WRITE_B64      V_CL1, (V_XS + 4 * _k + 2), (40 * (8 * _bt + _k))
-%assign _k (_k + 1)
-%endrep
-    C4_S_MOV_B64         S_EXEC, 32
-%if _bt == 0
-    C4_S_WAITCNT_LGKMCNT 0                          ; x staging free for the next 8 tokens
-%endif
-%assign _bt (_bt + 1)
 %endrep
     C4_S_WAITCNT_LGKMCNT 0
 %assign _j 0
@@ -340,13 +259,13 @@ times (256 - 64) db 0
     C4_V_AND_B32         (V_WQ + 2 * _j + 1), 22, (V_WQ + 2 * _j + 1)
 %assign _j (_j + 1)
 %endrep
+    C4_S_WAITCNT_VMCNT   0
     C4_S_NOP             2
     CHUNK_ITERS
 
     ; ---- chunk result (level 4 partial) -> LDS (W area of the wave), wave 0 combines ----
     C4_V_LSHLREV_B32     V_T, R_IMM(4), 0
     C4_S_MUL_I32_LIT     23, 48, WSZ
-    C4_S_ADD_U32_LIT     23, 23, XCS
     C4_V_ADD_U32         V_T, 23, V_T
     C4_DS_WRITE_B128     V_T, (V_S + 16), 0
     C4_S_WAITCNT_LGKMCNT 0
@@ -357,7 +276,6 @@ times (256 - 64) db 0
     C4_S_MOV_B32         13, R_IMM(0)               ; half
 .hloop:
     C4_S_MUL_I32_LIT     23, 13, 4 * WSZ
-    C4_S_ADD_U32_LIT     23, 23, XCS
     C4_V_ADD_U32         V_T + 1, 23, V_T
 %assign _c 0
 %rep 4

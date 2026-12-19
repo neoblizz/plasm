@@ -1,8 +1,10 @@
-# Makefile.moe - gfx950 qwen4 MoE group (make -f Makefile.moe [moe-verify])
+# Makefile.moe - gfx942 qwen4 MoE group (make -f Makefile.moe [moe-verify])
 ROOT := ../../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx942/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 NASM ?= nasm
-OBJDUMP ?= /usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin/llvm-objdump
+LLVM ?= /opt/rocm/llvm/bin
+LLVM_BIN ?= $(LLVM)
+OBJDUMP ?= $(LLVM_BIN)/llvm-objdump
 BUILD := build
 INC := $(ROOT)/toolchain/isa/cdna3_gfx942.inc moe_common.inc c4_extra_moe.inc
 MOE_KERNELS := k_moe_q4k k_moe_q5k k_moe_q6k k_moe_iq4xs \
@@ -26,5 +28,6 @@ $(MOE_BINS): $(BUILD)/%.bin: %.asm $(INC)
 moe-verify: $(MOE_BINS)
 	@for k in $(MOE_KERNELS); do \
 		printf "%-24s %6d B  " $$k $$(stat -c %s $(BUILD)/$$k.bin); \
-		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx942 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		report=$$(python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx942 --objdump "$(OBJDUMP)" --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
+		printf '%s\n' "$$report" | tail -n 1; \
 	done

@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_ns_gmoe.asm - CDNA4 (gfx950) N_SEQ grouped MoE expert GEMMs
+; qwen4/kernels/k_ns_gmoe.asm - CDNA3 (gfx942) N_SEQ grouped MoE expert GEMMs
 ; (-DNS_GMOE) with v_mfma_i32_16x16x32_i8, one source for:
 ;   -DGU_Q4K / -DGU_Q5K: gate + up (K = 2048) of one expert for a tile of up to
 ;     16 picks, h = silu(gate) * up -> f32 [q][512] (q = sorted pick index).
@@ -10,6 +10,8 @@
 ; WG = 4 row groups x 16 output rows x 16 picks (x loaded once). NW waves split K
 ; (GU: 8 x 1 super-block, DN: 4 x half a super-block; wave w: sub-blocks SPW w .. SPW w + SPW - 1). MFMA A = W (lane l: row l & 15, elements 8 (l >> 4) .. + 7
 ; of the 32-element sub-block), B = x (Q8_1 block of the sub-block, pick l & 15).
+; Load each lane's W headers and qs directly into VGPRs for both GU and DN.
+; Only decoded scales, x scales, and two alternating combine tiles live in LDS.
 ; Per sub-block and element: acc = fma(d sc dx, float(P), acc); acc -= dmin m sx
 ; (sub-blocks in K order). WG sum: wave 0 adds waves 1 .. NW - 1 in order.
 ;
@@ -17,7 +19,7 @@
 ;   +0x18 u64 x (GU: ACT_CUR_Q8 of row 0, row r at + r x_stride; DN: H_Q8,
 ;   pick q at + q x_stride), +0x20 u64 tile table, +0x28 u32 x_stride
 ;   (GU: NS_SEQ_STRIDE, DN: 640), +0x2C u32 expert stride (bytes).
-; Launch: GU block_x = 512, lds = 77824; DN block_x = 256, lds = 14336;
+; Launch: GU block_x = 512, lds = 57344; DN block_x = 256, lds = 14336;
 ;   grid_x = (tiles << RTL) x block_x
 ;   (RTL = 3 for GU, 5 for DN: WG = 4 row groups of 16 rows); WGs with tile >= ntiles exit.
 ; ============================================================================
@@ -86,15 +88,7 @@ bits 64
 %define IPS     (NPAIR / NSB)   ; pairs per super-block
 %define RGL     2               ; log2 row groups of 16 per WG (x loaded once)
 %define CMB     (XSOFF + 128 * SPW) ; 2 combine areas of NMAT KiB
-%ifdef GU
-%define PF      1               ; GU: next row group's headers + qs prefetched to LDS (global_load_lds)
-%endif
-%ifdef PF
-%define RAWO    (CMB + 1024 * NMAT) ; one combine area; raw [m][16 rows][header 16 + qs 128]
-%define WLDS    (RAWO + 2304 * NMAT)
-%else
 %define WLDS    (CMB + 2048 * NMAT) ; LDS per wave
-%endif
 %define XSOFF   (NMAT * NSB * 1024)
 
 %macro MFMA_I32_16X16X32_I8 4   ; vdst, src0, src1, src2 (9-bit operands)
@@ -116,43 +110,6 @@ bits 64
     C4_V_ADD_CO_U32      %1, %5, %1
     C4_V_MOV_B32         (%1) + 1, (%5) + 1
     C4_V_ADDC_CO_U32     (%1) + 1, R_VSRC((%1) + 1), %6
-%endmacro
-
-%macro GLD_LDS_X4 2             ; global_load_lds_dwordx4: LDS M0 + 16 lane <- saddr pair %2 + vgpr %1
-    dd 0xDDF48000
-    dd ((((%2) & 0x7F) << 16) | ((%1) & 0xFF))
-%endmacro
-; raw headers + qs of 16 rows (one row group) and both matrices -> LDS (offsets v18..v20)
-%macro PF_DMA 0
-%assign _m 0
-%rep NMAT
-%assign _k 0
-%rep 3
-    C4_S_ADD_U32_LIT     S_M0, 38, (RAWO + 2304 * _m + 1024 * _k)
-%if _k == 2
-    C4_S_MOV_B32_LIT     S_EXEC_LO, 0xFFFF          ; chunks 128 .. 143
-    C4_S_MOV_B32         S_EXEC_HI, R_IMM(0)
-%else
-    C4_S_NOP             0
-%endif
-    GLD_LDS_X4           (18 + _k), (30 + 2 * _m)
-%if _k == 2
-    C4_S_MOV_B32         S_EXEC_LO, 193
-    C4_S_MOV_B32         S_EXEC_HI, 193
-%endif
-%assign _k (_k + 1)
-%endrep
-%assign _m (_m + 1)
-%endrep
-%endmacro
-%macro PF_QH 0
-%ifdef QH
-%assign _m 0
-%rep NMAT
-    GLD_X2               (V_QH + 2 * _m), V_WQH, (30 + 2 * _m), 0
-%assign _m (_m + 1)
-%endrep
-%endif
 %endmacro
 
 %define V_T     1               ; 4 temps
@@ -408,35 +365,6 @@ times (256 - 64) db 0
     C4_GLOBAL_LOAD_DWORDX2 (V_B + 2 * _sl), V_XA, 0x7F, (40 * _sl), 0
 %assign _sl (_sl + 1)
 %endrep
-%ifdef PF
-    C4_S_LSHL_B32        23, 21, R_IMM(4)
-    C4_S_MUL_I32_LIT     23, 23, (KSB * SBB)
-    C4_S_MUL_I32_LIT     27, 35, SBB
-    C4_S_ADD_U32         23, 23, 27                 ; first row of the row group, super-block sb0
-%assign _k 0
-%rep 3
-    C4_S_MOV_B32_LIT     27, (64 * _k)
-    C4_V_ADD_U32         V_T, 27, 0                 ; c
-    C4_S_MOV_B32_LIT     27, 0x1C71C71D
-    C4_V_MUL_HI_U32      V_T + 1, R_VSRC(V_T), 27   ; r = c / 9
-    C4_V_MUL_LO_U32      V_T + 2, R_VSRC(V_T + 1), R_IMM(9)
-    C4_V_SUB_U32         V_T + 2, R_VSRC(V_T), V_T + 2   ; piece
-    C4_V_LSHLREV_B32     V_T + 3, R_IMM(4), V_T + 2
-%ifdef Q5K
-    V_MIN_U32_MF         V_T + 2, R_IMM(1), V_T + 2
-    C4_V_LSHLREV_B32     V_T + 2, R_IMM(5), V_T + 2
-    C4_V_ADD_U32         V_T + 3, R_VSRC(V_T + 3), V_T + 2   ; header 0, qs 48 + 16 (piece - 1)
-%elifdef IQ4
-    C4_S_MOV_B32_LIT     27, 120
-    V_MIN_U32_MF         V_T + 3, 27, V_T + 3       ; piece 8: bytes 120 .. 135
-%endif
-    C4_S_MOV_B32_LIT     27, (KSB * SBB)
-    C4_V_MUL_LO_U32      (18 + _k), R_VSRC(V_T + 1), 27
-    C4_V_ADD_U32         (18 + _k), R_VSRC(18 + _k), V_T + 3
-    C4_V_ADD_U32         (18 + _k), 23, (18 + _k)
-%assign _k (_k + 1)
-%endrep
-%endif
 
     ; ---- LDS addresses (wave base s38) ----
     C4_S_MUL_I32_LIT     38, 48, WLDS
@@ -459,24 +387,6 @@ times (256 - 64) db 0
     C4_S_ADD_U32         23, 23, 38
 %endif
     C4_V_ADD_U32         V_LRS, 23, V_LRS           ; wb + 128 joff + 16 g
-%ifdef PF
-    C4_S_ADD_U32_LIT     23, 38, RAWO
-    C4_S_MOV_B32_LIT     27, 144
-    C4_V_MUL_LO_U32      V_WH, R_VSRC(V_P), 27
-    C4_V_ADD_U32         V_WH, 23, V_WH             ; raw header of row p
-%ifdef IQ4
-    C4_V_AND_B32         V_WQ, R_IMM(1), V_G
-    C4_V_LSHLREV_B32     21, R_IMM(4), V_WQ
-    C4_V_ADD_U32         21, R_VSRC(21), V_WH       ; sub-block 7: + 120 + 16 (g & 1)
-    C4_V_LSHLREV_B32     V_WQ, R_IMM(3), V_WQ
-    C4_V_ADD_U32         V_WQ, R_VSRC(V_WQ), V_WH
-    C4_V_ADD_U32         V_WQ, R_IMM(8), V_WQ       ; raw qs + 8 (g & 1)
-%else
-    C4_V_LSHLREV_B32     V_WQ, R_IMM(3), V_G
-    C4_V_ADD_U32         V_WQ, R_VSRC(V_WQ), V_WH
-    C4_V_ADD_U32         V_WQ, R_IMM(16), V_WQ      ; raw qs + 8 g
-%endif
-%endif
     ; scale byte shifts and masks
     C4_V_AND_B32         V_SH, R_IMM(1), V_G
     C4_V_LSHLREV_B32     V_SH, R_IMM(4), V_SH
@@ -509,49 +419,11 @@ times (256 - 64) db 0
 %assign _i (_i + 1)
 %endrep
     C4_S_MOV_B32_LIT     49, CMB
-%ifdef PF
-    C4_S_MOV_B32_LIT     52, (2 * CMB)              ; one combine area
-%else
     C4_S_MOV_B32_LIT     52, (2 * CMB + 1024 * NMAT)
-%endif
     C4_S_MOV_B32_LIT     53, (16 * KSB * SBB)
     C4_S_MOV_B32         51, R_IMM(1 << RGL)
-%ifdef PF
-    PF_DMA
-%endif
 
 .rg:                            ; ---- row group: W headers, qh, qs ----
-%ifdef PF
-    C4_S_WAITCNT_VMCNT   0
-%assign _m 0
-%rep NMAT
-    C4_DS_READ_B128      (V_H + 4 * _m), V_WH, (2304 * _m)
-%ifdef IQ4
-%assign _sl 0
-%rep SPW - 1
-    C4_DS_READ_B64       (V_AL + 2 * (_m * SPW + _sl)), V_WQ, (2304 * _m + 16 * _sl)
-%assign _sl (_sl + 1)
-%endrep
-    C4_DS_READ_B64       (V_AL + 2 * (_m * SPW + _sl)), 21, (2304 * _m + 120)
-%else
-%assign _pl 0
-%rep NPAIR
-    C4_DS_READ_B64       (V_AL + 2 * (_m * NPAIR + _pl)), V_WQ, (2304 * _m + 32 * _pl)
-%assign _pl (_pl + 1)
-%endrep
-%endif
-%assign _m (_m + 1)
-%endrep
-    PF_QH                                           ; qh: global, before the next DMA
-    C4_S_WAITCNT_LGKMCNT 0
-    C4_S_CMP_EQ_U32      51, R_IMM(1)
-    C4_S_CBRANCH_SCC1    .pf0
-    C4_V_ADD_U32         18, 53, 18
-    C4_V_ADD_U32         19, 53, 19
-    C4_V_ADD_U32         20, 53, 20
-    PF_DMA                                          ; next row group
-.pf0:
-%else
 %assign _m 0
 %rep NMAT
 %assign _s 0
@@ -591,16 +463,13 @@ times (256 - 64) db 0
 %assign _m (_m + 1)
 %endrep
 %endif
-%endif
 %assign _e 0
 %rep 4 * NMAT
     C4_V_MOV_B32         (V_ACC + _e), R_IMM(0)
 %assign _e (_e + 1)
 %endrep
     ; ---- headers -> d sc, dmin m in LDS [m][sb][j][row]; x d, s -> LDS [sl][p] ----
-%ifndef PF
     C4_S_WAITCNT_VMCNT   NALD
-%endif
 %assign _h 0
 %rep NMAT * NSB
 %ifdef IQ4
@@ -630,15 +499,7 @@ times (256 - 64) db 0
 %assign _h (_h + 1)
 %endrep
 
-%ifndef PF
     C4_S_WAITCNT_VMCNT   0
-%elifdef QH
-    C4_S_WAITCNT_VMCNT   (3 * NMAT)                 ; qh, not the next DMA
-    C4_S_CMP_EQ_U32      51, R_IMM(1)
-    C4_S_CBRANCH_SCC0    .pf1
-    C4_S_WAITCNT_VMCNT   0                          ; last row group: no DMA
-.pf1:
-%endif
 %ifdef IQ4
     ; ---- A: IQ4_NL lookup of the low (g < 2) or high (g >= 2) nibbles ----
     C4_V_LSHRREV_B32     V_ST, R_IMM(1), V_G
@@ -722,9 +583,6 @@ times (256 - 64) db 0
 %assign _m (_m + 1)
 %endrep
 %endif
-%ifndef PF
-    C4_S_WAITCNT_VMCNT   0
-%endif
     C4_S_WAITCNT_LGKMCNT 0
     C4_S_NOP             2
 
@@ -779,19 +637,11 @@ times (256 - 64) db 0
     C4_S_BARRIER
     C4_S_CMP_EQ_U32      48, R_IMM(0)
     C4_S_CBRANCH_SCC0    .next
-%if WLDS * NW > 65536
-    C4_S_MOV_B32_LIT     23, (4 * WLDS)
-    C4_V_ADD_U32         V_T + 3, 23, V_T           ; DS offset < 64 KiB
-%endif
 %assign _w 1
 %rep NW - 1
 %assign _m 0
 %rep NMAT
-%if WLDS * _w + 1024 * _m > 65535
-    C4_DS_READ_B128      (V_AL + 4 * _m), V_T + 3, (WLDS * (_w - 4) + 1024 * _m)
-%else
     C4_DS_READ_B128      (V_AL + 4 * _m), V_T, (WLDS * _w + 1024 * _m)
-%endif
 %assign _m (_m + 1)
 %endrep
     C4_S_WAITCNT_LGKMCNT 0
@@ -823,17 +673,10 @@ times (256 - 64) db 0
     C4_S_MOV_B64         S_EXEC, 28
 .next:                          ; ---- next row group ----
     C4_S_SUB_U32         49, 52, 49                 ; other combine area
-%ifdef PF
-    C4_S_BARRIER                                    ; combine area read by wave 0
-%ifdef QH
-    C4_V_ADD_U32         V_WQH, 53, V_WQH
-%endif
-%else
     C4_V_ADD_U32         V_WH, 53, V_WH
     C4_V_ADD_U32         V_WQ, 53, V_WQ
 %ifdef QH
     C4_V_ADD_U32         V_WQH, 53, V_WQH
-%endif
 %endif
 %ifdef Q6K
     C4_V_ADD_U32         17, 53, 17

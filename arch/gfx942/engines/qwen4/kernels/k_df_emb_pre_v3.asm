@@ -1,8 +1,9 @@
 ; ============================================================================
-; qwen4/kernels/k_df_emb_pre_v3.asm - CDNA4 (gfx950) Zero-LDS MFMA_Q8_128
+; qwen4/kernels/k_df_emb_pre_v3.asm - CDNA3 (gfx942) MFMA_Q8_128
 ; Fused ANCHOR_BF16_EMBED + EMB_NORM0 + DYN_L0 + CONV0_L0 + QKV_L0!
 ;
-; v3 MI355X SPX XCD-0-Local Architecture:
+; On SPX, the first stage is local to XCD 0. For bitwise validation only,
+; DF_SPLIT_INPUT reads a pre-expanded f32 row from k_tok_embed at +0x28.
 ;   - Eliminates k_tok_embed dispatch (4.00 us in engine!) via direct BF16
 ;     anchor lookup in Stage 1 (b == 0 reads tok_embd_bf16[*anchor_tok_ptr]).
 ;   - TRUE SPX XCD affinity: xcd = tgid & 7, loc = tgid >> 3!
@@ -155,6 +156,10 @@ times (256 - 64) db 0
     C4_S_CMP_EQ_U32      68, R_IMM(0)
     C4_S_CBRANCH_SCC0    .s1_load_mask
 
+%ifdef DF_SPLIT_INPUT
+    C4_GLOBAL_LOAD_DWORDX4 N_H, N_O16, 12, 0, 0
+    C4_S_WAITCNT_VMCNT   0
+%else
     ; b == 0: load tok_id = *anchor_tok_ptr -> 4 BF16 elems from tok_embd_bf16[tok_id] -> f32!
     C4_S_LOAD_DWORD      26, 12, 0
     C4_V_LSHLREV_B32     N_A0, R_IMM(3), 0          ; tid * 8 B (4 BF16 elems)
@@ -171,6 +176,7 @@ times (256 - 64) db 0
     C4_V_LSHLREV_B32     N_H + 2, R_IMM(16), N_H + 1
     C4_V_AND_B32         N_H + 1, 26, N_H + 0
     C4_V_LSHLREV_B32     N_H + 0, R_IMM(16), N_H + 0
+%endif
     C4_S_BRANCH          .s1_have_h
 
 .s1_load_mask:

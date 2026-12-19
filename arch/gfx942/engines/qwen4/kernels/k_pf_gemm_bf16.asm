@@ -1,8 +1,8 @@
 ; ============================================================================
-; qwen4/kernels/k_pf_gemm_bf16.asm - CDNA4 (gfx950) c = 1 prefill dense GEMM
+; qwen4/kernels/k_pf_gemm_bf16.asm - CDNA3 (gfx942) c = 1 prefill dense GEMM
 ;   Y[t][n] = sum_k bf16(X[t][k]) * W[n][k]     (f32 accumulate)
 ; X f32 rows (rounded to bf16, RNE, when staged to LDS), W bf16 row-major
-; [N][K] (HF order), Y f32 rows. v_mfma_f32_16x16x32_bf16: A = W (16
+; [N][K] (HF order), Y f32 rows. Two v_mfma_f32_16x16x16_bf16: A = W (16
 ; outputs), B = X (16 tokens); D lane l = 4 consecutive outputs of token l & 15.
 ;
 ; Workgroup = 4 waves, tile 128 outputs x 128 tokens; wave w: outputs
@@ -68,8 +68,8 @@ times (256 - 64) db 0
 %macro STOREL 2                 ; LDS buffer, raw set base
 %assign _j 0
 %rep 4
-    C4_V_CVT_PK_BF16_F32 (CX + 2 * _j), R_VSRC((%2) + 8 + 4 * _j), R_VSRC((%2) + 9 + 4 * _j)
-    C4_V_CVT_PK_BF16_F32 (CX + 2 * _j + 1), R_VSRC((%2) + 10 + 4 * _j), R_VSRC((%2) + 11 + 4 * _j)
+    C4_CVT_PK_BF16_F32_X (CX + 2 * _j), R_VSRC((%2) + 8 + 4 * _j), R_VSRC((%2) + 9 + 4 * _j), V_T, V_T + 1
+    C4_CVT_PK_BF16_F32_X (CX + 2 * _j + 1), R_VSRC((%2) + 10 + 4 * _j), R_VSRC((%2) + 11 + 4 * _j), V_T, V_T + 1
 %assign _j (_j + 1)
 %endrep
     C4_DS_WRITE_B128     V_WL, (%2), (LBUF * (%1))
@@ -99,7 +99,7 @@ times (256 - 64) db 0
 %rep 4
 %assign _b 0
 %rep 4
-    C4_V_MFMA_F32_16X16X32_BF16 (ACC + 16 * _a + 4 * _b), R_VSRC((%1) + 4 * _a), R_VSRC((%2) + 4 * _b), R_VSRC(ACC + 16 * _a + 4 * _b)
+    C4_MFMA_F32_16X16X32_BF16_X (ACC + 16 * _a + 4 * _b), R_VSRC((%1) + 4 * _a), R_VSRC((%2) + 4 * _b), R_VSRC(ACC + 16 * _a + 4 * _b)
 %assign _b (_b + 1)
 %endrep
 %assign _a (_a + 1)

@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_bf16_b4_lm.asm - CDNA4 (gfx950) Native B=4 Register-
+; qwen4/kernels/k_gemv_bf16_b4_lm.asm - CDNA3 (gfx942) Native B=4 Register-
 ; Resident-X High-BW BF16 LM Head GEMV + Fused 128-Row Chunk Max (B = 1..4).
 ;
 ; Key upgrades over k_gemv_bf16_b8_v2.asm for FP8 MTP_K=3 (B=4) verify path:
@@ -42,7 +42,7 @@
 ; ============================================================================
 bits 64
 %include "cdna3_gfx942.inc"
-%include "c4_extra_bf16.inc"
+%include "bf16_gemv.inc"
 
 %ifndef CMAX
 %define CMAX        1
@@ -122,63 +122,12 @@ times (256 - 64) db 0
 %endrep
 %endmacro
 
-; ---- Compute 4 rows x 4 tokens = 16 accs (64 v_dot2c_f32_bf16) ----
-%macro COMPUTE_W4 1                     ; wbuf_vreg
-%assign %%d 0
-%rep 4
-  %assign %%t 0
-  %rep 4
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 4 + 0), R_VSRC(%1 + 0  + %%d), (V_X + %%t * 4 + %%d)
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 4 + 1), R_VSRC(%1 + 4  + %%d), (V_X + %%t * 4 + %%d)
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 4 + 2), R_VSRC(%1 + 8  + %%d), (V_X + %%t * 4 + %%d)
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 4 + 3), R_VSRC(%1 + 12 + %%d), (V_X + %%t * 4 + %%d)
-  %assign %%t (%%t + 1)
-  %endrep
-%assign %%d (%%d + 1)
-%endrep
+%macro COMPUTE_W4 1
+    BF16_GEMV_TILE       %1, 4, 1
 %endmacro
 
 ; ---- Exact 64-lane reduce-scatter: lane L (L&3==0) gets sum(V_ACC[L>>2]) ----
 ; idx = L>>2 = t*4 + r  =>  t = L>>4 (0..3), r = (L>>2)&3 (0..3)!
-%macro REDUCE16 0
-    C4_HAZ_DOT
-%assign %%i 0
-%rep 8
-    C4_V_PERMLANE32_SWAP_B32 (V_ACC + %%i), (V_ACC + %%i + 8)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 8
-    C4_V_ADD_F32         (V_ACC + %%i), R_VSRC(V_ACC + %%i), (V_ACC + %%i + 8)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 (V_ACC + %%i), (V_ACC + %%i + 4)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 4
-    C4_V_ADD_F32         (V_ACC + %%i), R_VSRC(V_ACC + %%i), (V_ACC + %%i + 4)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 0, V_ACC + 0, DPP_ROW_ROR(8), 0xF, 0x3, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 1, V_ACC + 1, V_ACC + 1, DPP_ROW_ROR(8), 0xF, 0x3, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 2, V_ACC + 2, DPP_ROW_ROR(8), 0xF, 0xC, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 1, V_ACC + 3, V_ACC + 3, DPP_ROW_ROR(8), 0xF, 0xC, 0
-    C4_HAZ_DPP
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 0, V_ACC + 0, DPP_ROW_ROR(12), 0xF, 0x5, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 1, V_ACC + 1, DPP_ROW_ROR(4),  0xF, 0xA, 0
-    C4_HAZ_DPP
-    C4_V_ADD_F32_DPP     V_ACC, V_ACC, V_ACC, DPP_QUAD_PERM(1,0,3,2)
-    C4_HAZ_DPP
-    C4_V_ADD_F32_DPP     V_ACC, V_ACC, V_ACC, DPP_QUAD_PERM(2,3,0,1)
-%endmacro
-
 %macro STORE_LDS_PARTIAL 0
     C4_S_AND_SAVEEXEC_B64 48, 50
     C4_DS_WRITE_B32      V_LDSWC, V_ACC, 0
@@ -209,10 +158,10 @@ times (256 - 64) db 0
 %endmacro
 
 %macro CVT_X_TOK 2
-    C4_V_CVT_PK_BF16_F32 (%1 + 0), R_VSRC(%2 + 0), R_VSRC(%2 + 1)
-    C4_V_CVT_PK_BF16_F32 (%1 + 1), R_VSRC(%2 + 2), R_VSRC(%2 + 3)
-    C4_V_CVT_PK_BF16_F32 (%1 + 2), R_VSRC(%2 + 4), R_VSRC(%2 + 5)
-    C4_V_CVT_PK_BF16_F32 (%1 + 3), R_VSRC(%2 + 6), R_VSRC(%2 + 7)
+    C4_CVT_PK_BF16_F32_X (%1 + 0), R_VSRC(%2 + 0), R_VSRC(%2 + 1), 14, 15
+    C4_CVT_PK_BF16_F32_X (%1 + 1), R_VSRC(%2 + 2), R_VSRC(%2 + 3), 14, 15
+    C4_CVT_PK_BF16_F32_X (%1 + 2), R_VSRC(%2 + 4), R_VSRC(%2 + 5), 14, 15
+    C4_CVT_PK_BF16_F32_X (%1 + 3), R_VSRC(%2 + 6), R_VSRC(%2 + 7), 14, 15
 %endmacro
 
 ; ============================================================================

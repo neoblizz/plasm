@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_bf16_b8_m2_v2.asm - CDNA4 (gfx950) XCD-Balanced
+; qwen4/kernels/k_gemv_bf16_b8_m2_v2.asm - CDNA3 (gfx942) XCD-Balanced
 ; Zero-M2-Tail 4-Chunk-Overlapped BF16 MFMA GEMV for M2 (12288+64 x 2048), B=1..8.
 ;
 ; Drop-in 96 B kernarg ABI replacement for k_gemv_bf16_b8_mfma.asm on M2!
@@ -22,10 +22,10 @@
 ; Launch (M2: 12288+64 x 2048):
 ;   grid_x  = n_wg * 256  (= 256 * 256 = 65536)
 ;   block_x = 256
-;   lds     = 82944 B
+;   lds     = 65536 B
 ; ============================================================================
 bits 64
-%include "pf_extra.inc"
+%include "bf16_mfma.inc"
 
 %ifndef X_BF16
 %define X_BF16      0
@@ -52,11 +52,10 @@ bits 64
 
 %define KSPLIT      4
 %define TILE_M      48
-%define ROW_STRIDE  1040
-%define W_SLICE     (16 * ROW_STRIDE)   ; 16,640 B/wave
-%define LDS_W_END   (4 * W_SLICE)       ; 66,560 B
+%define W_SLICE     (16 * ROW_STRIDE)
 %define EPI_BLK_SZ  (4 * 1024)          ; 4,096 B/block
-%define LDS_SZ      (LDS_W_END + 4 * EPI_BLK_SZ) ; 82,944 B
+%define LDS_SZ      (KSPLIT * W_SLICE)
+%define LDS_EPI     (LDS_SZ - 4 * EPI_BLK_SZ)
 
 ; ---- VGPR allocation (240 VGPRs <= 256, 1 wave/SIMD) ----
 %define V_LANE      0
@@ -127,14 +126,6 @@ times (256 - 64) db 0
     C4_S_ADD_U32         54, %5, 52
     C4_S_ADDC_U32        55, (%5 + 1), R_IMM(0)
     C4_GLOBAL_LOAD_DWORDX4 (%1 + 4 * %%j), V_LOFF, 54, 0, W_CPOL
-%assign %%j (%%j + 1)
-%endrep
-%endmacro
-
-%macro STAGE_W_PART 3
-%assign %%j 0
-%rep %2
-    C4_DS_WRITE_B128     V_WLDS_W, (%1 + 4 * %%j), ((%3 + %%j) * ROW_STRIDE)
 %assign %%j (%%j + 1)
 %endrep
 %endmacro
@@ -215,10 +206,10 @@ times (256 - 64) db 0
     C4_S_WAITCNT_VMCNT   ((%1) + 8)
 %assign %%t 0
 %rep 4
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 0), R_VSRC(V_X + 8 * %%t + 0), R_VSRC(V_X + 8 * %%t + 1)
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 1), R_VSRC(V_X + 8 * %%t + 2), R_VSRC(V_X + 8 * %%t + 3)
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 2), R_VSRC(V_X + 8 * %%t + 4), R_VSRC(V_X + 8 * %%t + 5)
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 3), R_VSRC(V_X + 8 * %%t + 6), R_VSRC(V_X + 8 * %%t + 7)
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 0), R_VSRC(V_X + 8 * %%t + 0), R_VSRC(V_X + 8 * %%t + 1), 10, 11
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 1), R_VSRC(V_X + 8 * %%t + 2), R_VSRC(V_X + 8 * %%t + 3), 10, 11
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 2), R_VSRC(V_X + 8 * %%t + 4), R_VSRC(V_X + 8 * %%t + 5), 10, 11
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 3), R_VSRC(V_X + 8 * %%t + 6), R_VSRC(V_X + 8 * %%t + 7), 10, 11
     C4_DS_WRITE_B64      V_XLDS_W, (V_X + 4 * %%t + 0), (%%t * ROW_STRIDE + 0)
     C4_DS_WRITE_B64      V_XLDS_W, (V_X + 4 * %%t + 2), (%%t * ROW_STRIDE + 512)
 %assign %%t (%%t + 1)
@@ -226,10 +217,10 @@ times (256 - 64) db 0
     C4_S_WAITCNT_VMCNT   (%1)
 %assign %%t 4
 %rep 4
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 0), R_VSRC(V_X + 8 * %%t + 0), R_VSRC(V_X + 8 * %%t + 1)
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 1), R_VSRC(V_X + 8 * %%t + 2), R_VSRC(V_X + 8 * %%t + 3)
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 2), R_VSRC(V_X + 8 * %%t + 4), R_VSRC(V_X + 8 * %%t + 5)
-    C4_V_CVT_PK_BF16_F32 (V_X + 4 * %%t + 3), R_VSRC(V_X + 8 * %%t + 6), R_VSRC(V_X + 8 * %%t + 7)
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 0), R_VSRC(V_X + 8 * %%t + 0), R_VSRC(V_X + 8 * %%t + 1), 10, 11
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 1), R_VSRC(V_X + 8 * %%t + 2), R_VSRC(V_X + 8 * %%t + 3), 10, 11
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 2), R_VSRC(V_X + 8 * %%t + 4), R_VSRC(V_X + 8 * %%t + 5), 10, 11
+    C4_CVT_PK_BF16_F32_X (V_X + 4 * %%t + 3), R_VSRC(V_X + 8 * %%t + 6), R_VSRC(V_X + 8 * %%t + 7), 10, 11
     C4_DS_WRITE_B64      V_XLDS_W, (V_X + 4 * %%t + 0), (%%t * ROW_STRIDE + 0)
     C4_DS_WRITE_B64      V_XLDS_W, (V_X + 4 * %%t + 2), (%%t * ROW_STRIDE + 512)
 %assign %%t (%%t + 1)
@@ -242,33 +233,6 @@ times (256 - 64) db 0
 %assign %%s (%%s + 1)
 %endrep
     C4_S_WAITCNT_LGKMCNT 0
-%endmacro
-
-%macro MFMA_16STEPS 1
-    C4_S_WAITCNT_LGKMCNT 0
-    C4_DS_READ_B128      V_WA0, V_WLDS_R, 0
-    C4_DS_READ_B128      V_WA1, V_WLDS_R, 64
-    C4_DS_READ_B128      V_WA2, V_WLDS_R, 128
-%assign %%s 0
-%rep 13
-    C4_S_WAITCNT_LGKMCNT 2
-  %if (%%s % 3) == 0
-    %define %%WA V_WA0
-  %elif (%%s % 3) == 1
-    %define %%WA V_WA1
-  %else
-    %define %%WA V_WA2
-  %endif
-    C4_V_MFMA_F32_16X16X32_BF16 (%1), R_VSRC(%%WA), R_VSRC(V_X + 4 * %%s), R_VSRC(%1)
-    C4_DS_READ_B128      %%WA, V_WLDS_R, ((%%s + 3) * 64)
-%assign %%s (%%s + 1)
-%endrep
-    C4_S_WAITCNT_LGKMCNT 2
-    C4_V_MFMA_F32_16X16X32_BF16 (%1), R_VSRC(V_WA1), R_VSRC(V_X + 52), R_VSRC(%1)
-    C4_S_WAITCNT_LGKMCNT 1
-    C4_V_MFMA_F32_16X16X32_BF16 (%1), R_VSRC(V_WA2), R_VSRC(V_X + 56), R_VSRC(%1)
-    C4_S_WAITCNT_LGKMCNT 0
-    C4_V_MFMA_F32_16X16X32_BF16 (%1), R_VSRC(V_WA0), R_VSRC(V_X + 60), R_VSRC(%1)
 %endmacro
 
 %macro REDUCE_KS4_F4 0
@@ -361,6 +325,7 @@ times (256 - 64) db 0
     C4_V_LSHLREV_B32     (V_TMP + 0), R_IMM(4), V_G
     C4_V_ADD_U32         V_WLDS_R, R_VSRC(V_WLDS_R), (V_TMP + 0)
     C4_V_ADD_U32         V_WLDS_R, 52, V_WLDS_R
+    SWIZZLE_W_READ
 
     C4_S_SUB_U32         54, 14, R_IMM(1)
     PF_V_MIN_U32         (V_TMP + 1), 54, V_R
@@ -402,7 +367,7 @@ times (256 - 64) db 0
 
     ; Pre-compute epilogue LDS write offset in V_TMP+0 (preserved across MFMAs!)
     C4_S_LSHL_B32        52, 28, R_IMM(10)
-    C4_S_ADD_U32_LIT     52, 52, LDS_W_END
+    C4_S_ADD_U32_LIT     52, 52, LDS_EPI
     C4_V_ADD_U32         (V_TMP + 0), 52, V_LOFF
 
     ; Check if this WG owns an XCD-balanced M2 slice on tile 0!
@@ -459,9 +424,6 @@ times (256 - 64) db 0
     STAGE_W_PART         (V_W1 + 32), 4, 8
     C4_S_WAITCNT_VMCNT   (16 + M2_ROWS)
     STAGE_W_PART         (V_W1 + 48), 4, 12
-    ; Early epilogue write of B0 hidden under B1 MFMA!
-    PF_HAZ_MFMA
-    C4_DS_WRITE_B128     (V_TMP + 0), (V_ACC + 0), (0 * EPI_BLK_SZ)
     MFMA_16STEPS         (V_ACC + 4)
 
     ; NOW compute M2 BEFORE B2 (M2 arrived BEFORE B2 -> ZERO tail after B2!)
@@ -471,8 +433,6 @@ times (256 - 64) db 0
     C4_V_MOV_B32         (V_ACC + 15), R_IMM(0)
     C4_S_WAITCNT_VMCNT   16
     STAGE_W_PART         V_WM2, M2_ROWS, 0
-    PF_HAZ_MFMA
-    C4_DS_WRITE_B128     (V_TMP + 0), (V_ACC + 4), (1 * EPI_BLK_SZ)
     MFMA_16STEPS         (V_ACC + 12)
 
     ; B2 4-chunk stage (LAST block!)
@@ -484,8 +444,6 @@ times (256 - 64) db 0
     STAGE_W_PART         (V_W0 + 32), 4, 8
     C4_S_WAITCNT_VMCNT   0
     STAGE_W_PART         (V_W0 + 48), 4, 12
-    PF_HAZ_MFMA
-    C4_DS_WRITE_B128     (V_TMP + 0), (V_ACC + 12), (3 * EPI_BLK_SZ)
     MFMA_16STEPS         (V_ACC + 8)
     C4_S_BRANCH          .epi_sync
 
@@ -525,7 +483,6 @@ times (256 - 64) db 0
     STAGE_W_PART         (V_W1 + 32), 4, 8
     C4_S_WAITCNT_VMCNT   16
     STAGE_W_PART         (V_W1 + 48), 4, 12
-    C4_DS_WRITE_B128     (V_TMP + 0), (V_ACC + 0), (0 * EPI_BLK_SZ)
     MFMA_16STEPS         (V_ACC + 4)
 
     C4_S_WAITCNT_VMCNT   12
@@ -536,13 +493,17 @@ times (256 - 64) db 0
     STAGE_W_PART         (V_W0 + 32), 4, 8
     C4_S_WAITCNT_VMCNT   0
     STAGE_W_PART         (V_W0 + 48), 4, 12
-    C4_DS_WRITE_B128     (V_TMP + 0), (V_ACC + 4), (1 * EPI_BLK_SZ)
     MFMA_16STEPS         (V_ACC + 8)
 
-    ; ---- ONLY B2 LEFT TO WRITE BEFORE SINGLE BARRIER! ----
 .epi_sync:
-    PF_HAZ_MFMA
+    BEGIN_SPLIT_K_REDUCTION
+    C4_DS_WRITE_B128     (V_TMP + 0), (V_ACC + 0), (0 * EPI_BLK_SZ)
+    C4_DS_WRITE_B128     (V_TMP + 0), (V_ACC + 4), (1 * EPI_BLK_SZ)
     C4_DS_WRITE_B128     (V_TMP + 0), (V_ACC + 8), (2 * EPI_BLK_SZ)
+    C4_S_CMP_EQ_U32      46, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .no_m2_store
+    C4_DS_WRITE_B128     (V_TMP + 0), (V_ACC + 12), (3 * EPI_BLK_SZ)
+.no_m2_store:
     C4_S_WAITCNT_LGKMCNT 0
     C4_S_BARRIER
 
@@ -552,7 +513,7 @@ times (256 - 64) db 0
     C4_S_CBRANCH_SCC1    .next_tile
 
     ; Wave 3 reduces & stores M2 (ssm_ba)
-    C4_S_MOV_B32_LIT     52, (LDS_W_END + 3 * EPI_BLK_SZ)
+    C4_S_MOV_B32_LIT     52, (LDS_EPI + 3 * EPI_BLK_SZ)
     C4_V_ADD_U32         (V_TMP + 0), 52, V_LOFF
 %assign _w 0
 %rep 4
@@ -586,7 +547,7 @@ times (256 - 64) db 0
 
 .epi_m1_reduce:
     C4_S_MUL_I32_LIT     52, 28, EPI_BLK_SZ
-    C4_S_ADD_U32_LIT     52, 52, LDS_W_END
+    C4_S_ADD_U32_LIT     52, 52, LDS_EPI
     C4_V_ADD_U32         (V_TMP + 0), 52, V_LOFF
 %assign _w 0
 %rep 4
@@ -654,16 +615,16 @@ times (256 - 64) db 0
     C4_S_WAITCNT_VMCNT   0
     STAGE_W_PART         V_W0, M2_ROWS, 0
     MFMA_16STEPS         (V_ACC + 0)
-    PF_HAZ_MFMA
+    BEGIN_SPLIT_K_REDUCTION
     C4_S_LSHL_B32        52, 28, R_IMM(10)
-    C4_S_ADD_U32_LIT     52, 52, LDS_W_END
+    C4_S_ADD_U32_LIT     52, 52, LDS_EPI
     C4_V_ADD_U32         (V_TMP + 0), 52, V_LOFF
     C4_DS_WRITE_B128     (V_TMP + 0), (V_ACC + 0), 0
     C4_S_WAITCNT_LGKMCNT 0
     C4_S_BARRIER
     C4_S_CMP_EQ_U32      28, R_IMM(0)
     C4_S_CBRANCH_SCC0    .m2_next
-    C4_S_MOV_B32_LIT     52, LDS_W_END
+    C4_S_MOV_B32_LIT     52, LDS_EPI
     C4_V_ADD_U32         (V_TMP + 0), 52, V_LOFF
 %assign _w 0
 %rep 4

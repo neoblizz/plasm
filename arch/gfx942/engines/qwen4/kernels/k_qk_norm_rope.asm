@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_qk_norm_rope.asm - CDNA4 (gfx950) Q/gate Split + QK RMSNorm + Partial RoPE + KV Store
+; qwen4/kernels/k_qk_norm_rope.asm - CDNA3 (gfx942) Q/gate Split + QK RMSNorm + Partial RoPE + KV Store
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_qk_norm_rope.asm (same kernarg, same output).
 ;
 ; 18 workgroups per token (wg 0..15 = Q heads, 16..17 = KV heads), 256 threads (d = 0..255):
@@ -26,7 +26,7 @@
 ; raw k -> ring[pos & 15]; pos % 4 == 3: mean of the raw keys of pos - 3 .. pos (rows
 ; of this dispatch from qk, older rows from the ring) -> k norm -> RoPE at pos - 3 ->
 ; fp8 KC[pos >> 2]. Rounding as vLLM's fused prepare: projection output, norm output,
-; cos / sin, each RoPE product and sum to bf16 (RNE), then e4m3fn (RNE). Wave 0 only.
+; cos / sin, each RoPE product and sum to bf16 (RNE), then e4m3fnuz (RNE). Wave 0 only.
 ; Launch: grid_x = 23 * 256 (B = 1) or B * 32 * 256.
 ; ============================================================================
 bits 64
@@ -238,7 +238,7 @@ times (256 - 64) db 0
     dd 0xFFFF0000
 %endmacro
 ; v10 / v11 = dims l / 64 + l (bf16 values), v12 / v13 = norm weights (+1), v4 = inv_freq[l & 31],
-; %1 = position SGPR, s44 / s45 = 1/(2 pi) hi / lo. Out: v10 bytes 0 / 1 = e4m3fn of dims l / 64 + l.
+; %1 = position SGPR, s44 / s45 = 1/(2 pi) hi / lo. Out: v10 bytes 0 / 1 = e4m3fnuz of dims l / 64 + l.
 %macro IDX_NORM_ROPE 1
     C4_V_MUL_F32         14, R_VSRC(10), 10
     C4_V_FMAC_F32        14, R_VSRC(11), 11
@@ -280,6 +280,12 @@ times (256 - 64) db 0
     C4_HAZ_VALU_SGPR
     C4_V_CNDMASK_B32     10, R_VSRC(23), 16
     IDX_BF16R            10
+    C4_V_MOV_B32_LIT     9, 0x43700000
+    C4_V_MIN_F32         10, R_VSRC(9), 10
+    C4_V_MIN_F32         11, R_VSRC(9), 11
+    C4_V_MOV_B32_LIT     9, 0xC3700000
+    C4_V_MAX_F32         10, R_VSRC(9), 10
+    C4_V_MAX_F32         11, R_VSRC(9), 11
     C4_V_CVT_PK_FP8_F32  10, R_VSRC(10), R_VSRC(11), 0
 %endmacro
 

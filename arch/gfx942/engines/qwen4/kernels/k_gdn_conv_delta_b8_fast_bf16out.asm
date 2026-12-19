@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gdn_conv_delta_b8_fast_bf16out.asm - CDNA4 (gfx950) [BF16OUT]
+; qwen4/kernels/k_gdn_conv_delta_b8_fast_bf16out.asm - CDNA3 (gfx942) [BF16OUT]
 ; True single-pass B=8 fused GDN: Conv1d(k=4)+SiLU + 8-token chunked WY gated
 ; delta rule + fused RMSNorm + SiLU output gate (F32OUT), drop-in kernarg ABI
 ; replacement for k_gdn_conv_delta_b4 -DB8 -DF32OUT (KSLOT_GDN_CONV_DELTA_B8_F32).
@@ -205,32 +205,8 @@ bits 64
 %endrep
 %assign _k 0
 %rep 4
-    C4_V_MOV_B32         ((%2) + _k), R_VSRC((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 ((%2) + _k), ((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_ADD_F32         ((%1) + _k), R_VSRC((%2) + _k), ((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_MOV_B32         ((%2) + _k), R_VSRC((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_PERMLANE32_SWAP_B32 ((%2) + _k), ((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_ADD_F32         ((%1) + _k), R_VSRC((%2) + _k), ((%1) + _k)
+    C4_RED_PL16          C4_RED_ADD_F32, ((%1) + _k), ((%2) + _k)
+    C4_RED_PL32          C4_RED_ADD_F32, ((%1) + _k), ((%2) + _k)
 %assign _k (_k + 1)
 %endrep
 %endmacro
@@ -495,8 +471,12 @@ times (256 - 64) db 0
     C4_S_CMP_EQ_U32      45, R_IMM(1)
     C4_S_MOV_B32_LIT     85, 0x2A000000
     C4_S_CSELECT_B32     85, 85, R_IMM(0)
+%ifdef F32OUT
+    C4_S_ADD_U32         83, 82, 85
+%else
     C4_S_LSHL_B32        83, 3, R_IMM(8)            ; hv * 256 (128 bf16)
     C4_S_ADD_U32         83, 83, 85                 ; hv*256 + half_off
+%endif
     C4_S_ADD_U32         4, 4, 83
     C4_S_ADDC_U32        5, 5, R_IMM(0)             ; s[4:5] = out_bf16[4*ep, hv]
     C4_S_ADD_U32         82, 82, 85                 ; hv*512 + half_off
@@ -927,15 +907,23 @@ times (256 - 64) db 0
 %rep 4
     PK_MUL_BCAST         (20 + 2*_k), (20 + 2*_k), (40 + _k)
     PF_V_PK_MUL_F32      (20 + 2*_k), R_VSRC(20 + 2*_k), R_VSRC(28 + 2*_k), 3
-    C4_V_CVT_PK_BF16_F32 (20 + _k),   R_VSRC(20 + 2*_k), R_VSRC(20 + 2*_k + 1)
+%ifndef F32OUT
+    C4_CVT_PK_BF16_F32_X (20 + _k),   R_VSRC(20 + 2*_k), R_VSRC(20 + 2*_k + 1), 44, 45
+%endif
 %assign _k (_k + 1)
 %endrep
     C4_S_MOV_B64         70, 4
 %assign _k 0
 %rep 4
+%ifdef F32OUT
+    C4_GLOBAL_STORE_DWORDX2 36, (20 + 2*_k), 70, 0, 0
+%define OUT_STRIDE 16384
+%else
     C4_GLOBAL_STORE_DWORD 37, (20 + _k), 70, 0, 0
+%define OUT_STRIDE 8192
+%endif
 %if _k < 3
-    C4_S_ADD_U32_LIT     70, 70, 8192
+    C4_S_ADD_U32_LIT     70, 70, OUT_STRIDE
     C4_S_ADDC_U32        71, 71, R_IMM(0)
 %endif
 %assign _k (_k + 1)

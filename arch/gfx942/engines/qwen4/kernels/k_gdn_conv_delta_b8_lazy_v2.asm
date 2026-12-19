@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gdn_conv_delta_b8_lazy_v2.asm - CDNA4 (gfx950) [BF16OUT]
+; qwen4/kernels/k_gdn_conv_delta_b8_lazy_v2.asm - CDNA3 (gfx942) [BF16OUT]
 ; High-speed Deferred-Commit 1-State B=8 fused GDN (v2):
 ;   100% BIT-EXACT (0 ULP) drop-in ABI replacement for k_gdn_conv_delta_b8_lazy.asm!
 ;
@@ -452,32 +452,8 @@ bits 64
 %endrep
 %assign _k 0
 %rep 4
-    C4_V_MOV_B32         ((%2) + _k), R_VSRC((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 ((%2) + _k), ((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_ADD_F32         ((%1) + _k), R_VSRC((%2) + _k), ((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_MOV_B32         ((%2) + _k), R_VSRC((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_PERMLANE32_SWAP_B32 ((%2) + _k), ((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_ADD_F32         ((%1) + _k), R_VSRC((%2) + _k), ((%1) + _k)
+    C4_RED_PL16          C4_RED_ADD_F32, ((%1) + _k), ((%2) + _k)
+    C4_RED_PL32          C4_RED_ADD_F32, ((%1) + _k), ((%2) + _k)
 %assign _k (_k + 1)
 %endrep
 %endmacro
@@ -1125,7 +1101,7 @@ times (256 - 64) db 0
 %rep 4
     PK_MUL_BCAST         (20 + 2*_k), (20 + 2*_k), (40 + _k)
     PF_V_PK_MUL_F32      (20 + 2*_k), R_VSRC(20 + 2*_k), R_VSRC(28 + 2*_k), 3
-    C4_V_CVT_PK_BF16_F32 (20 + _k),   R_VSRC(20 + 2*_k), R_VSRC(20 + 2*_k + 1)
+    C4_CVT_PK_BF16_F32_X (20 + _k),   R_VSRC(20 + 2*_k), R_VSRC(20 + 2*_k + 1), 44, 45
 %assign _k (_k + 1)
 %endrep
     C4_S_MOV_B64         70, 4

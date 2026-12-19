@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_df_select_smp_v2.asm - CDNA4 (gfx950) 25-WG x 8-Wave Parallel
+; qwen4/kernels/k_df_select_smp_v2.asm - CDNA3 (gfx942) 25-WG x 8-Wave Parallel
 ; DFlash2 CandidateSelector (both greedy scale==0 and distributional SMP_Q).
 ;
 ; Kernarg (104 B <= 128 B; exact 96 B layout of k_df_select_smp.bin + 1 ptr):
@@ -23,7 +23,7 @@
 ;
 ; Architecture:
 ;   - 25 WGs across 25 CUs (WG 0 = slot 0; WGs 1..24 = 4 WGs per slot e=1..6,
-;     each owning 4..5 pred rows -> MAX 2 DMAs/wave, ONLY 10 KiB cold HBM/CU,
+;     each owning 4..5 pred rows -> at most two 1 KiB copies per wave,
 ;     ONLY 4..5 dot iterations per CU!).
 ;   - Coalesced 1-dword/thread CPOL_SC1 flush (64..80 floats/WG, 64B-aligned)
 ;     + atomic arrive at scratch+0x1F00 (25th arriver self-resets counter to 0).
@@ -43,7 +43,7 @@ bits 64
 %define DF_MINP_HEX  0x3ca3d70a
 %endif
 
-; Per-WG LDS layout (13312 B = 13 KiB, 9.4x smaller than 124992 B!)
+; Per-WG LDS layout (13312 B = 13 KiB)
 %define L_SUCC      0                       ; 16 * 512 B = 8192 B
 %define L_PRED      8192                    ; 6 * 512 B = 3072 B (4..5 rows + 1 dummy)
 %define L_HP        11264                   ; 1024 B (hp[e+1])
@@ -59,9 +59,10 @@ CDNA4_KERNEL_DESC 256, 104, L_TOTAL, 64, 64, 0x80
 times (256 - 64) db 0
 
 ; local encoders
-%macro GLOBAL_LOAD_LDS_DWORDX4 3
-    dd (0xDDF48000 | ((%3) & 0x1FFF))
-    dd ((((%2) & 0x7F) << 16) | ((%1) & 0xFF))
+%macro STAGE_ROWS 4
+    C4_GLOBAL_LOAD_DWORDX4 V_COPY, %1, %2, 0, 0
+    C4_S_WAITCNT_VMCNT   0
+    C4_DS_WRITE_B128     %3, V_COPY, %4
 %endmacro
 %macro C4_GLOBAL_ATOMIC_ADD 6
     C4_GLOBAL 0x42, %1, %2, %3, %4, %5, %6
@@ -96,6 +97,9 @@ times (256 - 64) db 0
 %define V_PF        36                  ; v36..v37 (even pair)
 %define V_DA_S      38
 %define V_DA_P      39
+%define V_TID16     40
+%define V_WOFF      41
+%define V_COPY      42
 
 ; Stage 2 (last-arriver Wave 0 only; Stage 1 regs completely free!)
 ; v1 = V_LANE, v6 = V_LANE4 kept live; v2..v9 = Philox; v10..v23 = ids/vals;
@@ -157,6 +161,8 @@ times (256 - 64) db 0
     C4_S_LSHL_B32        28, 21, R_IMM(1)           ; 2 * wave
     C4_V_ADD_U32         V_C, 28, V_C               ; c = 2*w + h (0..15)
     C4_V_LSHLREV_B32     V_LANE4, R_IMM(2), V_LANE
+    C4_V_LSHLREV_B32     V_TID16, R_IMM(4), V_TID
+    C4_V_LSHLREV_B32     V_WOFF, R_IMM(4), V_LANE
 
     ; All 8 waves load their 2 succ IDs for slot e
     C4_S_LSHL_B32        28, 20, R_IMM(6)           ; e * 64
@@ -164,16 +170,13 @@ times (256 - 64) db 0
     C4_V_ADD_U32         V_DA_S, 28, V_TMP
     C4_GLOBAL_LOAD_DWORD V_DA_S, V_DA_S, 10, 0, 0   ; top_ids[e][c]
 
-    ; Wave 3 loads hp[e+1] -> L_HP (1 DMA, balanced!)
+    ; Wave 3 loads hp[e+1] -> L_HP
     C4_S_CMP_EQ_U32      21, R_IMM(3)
     C4_S_CBRANCH_SCC0    .check_pred_ids
     C4_S_ADD_U32         29, 20, R_IMM(1)           ; e + 1
     C4_S_LSHL_B32        29, 29, R_IMM(10)          ; (e+1) * 1024
-    C4_V_LSHLREV_B32     V_TMP, R_IMM(4), V_LANE
-    C4_V_ADD_U32         V_TMP, 29, V_TMP
-    C4_S_MOV_B32_LIT     S_M0, L_HP
-    C4_S_NOP             0
-    GLOBAL_LOAD_LDS_DWORDX4 V_TMP, 8, 0             ; hp[e+1] -> L_HP
+    C4_V_ADD_U32         V_TMP, 29, V_WOFF
+    STAGE_ROWS           V_TMP, 8, V_WOFF, L_HP
 
 .check_pred_ids:
     ; Load pred IDs (only Waves 0..1 when e > 0!) or anchor (WG 0 Wave 0)
@@ -194,9 +197,7 @@ times (256 - 64) db 0
     C4_S_CBRANCH_SCC0    .wait_ids
     C4_S_CMP_EQ_U32      21, R_IMM(2)
     C4_S_CBRANCH_SCC0    .wait_ids
-    C4_S_MOV_B32_LIT     S_M0, L_PRED + 4 * 512     ; local row 4 (+ dummy row 5)
-    C4_S_NOP             0
-    GLOBAL_LOAD_LDS_DWORDX4 V_T16, 14, 0            ; pred_cb[0] -> L_PRED + 2048
+    STAGE_ROWS           V_T16, 14, V_WOFF, L_PRED + 4 * 512
     C4_S_BRANCH          .wait_ids
 
 .wg0_anchor:
@@ -208,24 +209,19 @@ times (256 - 64) db 0
     C4_S_MOV_B32_LIT     23, 0xFFFF0000
     C4_S_WAITCNT         0, 0
 
-    ; All 8 waves issue 1 succ DMA -> L_SUCC + w*1024
-    C4_S_LSHL_B32        28, 21, R_IMM(10)          ; w * 1024
+    ; 16 * tid = 1024 * wave + 16 * lane, two candidate rows per wave.
     PF_V_MIN_U32         V_DA_S, 19, V_DA_S
     C4_V_MAD_U32_U24     V_DA_S, R_VSRC(V_DA_S), 32, R_VSRC(V_T16)
-    C4_S_ADD_U32_LIT     S_M0, 28, L_SUCC
-    C4_S_NOP             0
-    GLOBAL_LOAD_LDS_DWORDX4 V_DA_S, 16, 0           ; succ_cb -> L_SUCC
+    STAGE_ROWS           V_DA_S, 16, V_TID16, L_SUCC
 
-    ; Pred DMAs: e > 0 -> Waves 0..1 issue 1 pred DMA each; e == 0 -> Wave 0 issues anchor DMA
+    ; e > 0: waves 0..1 stage predecessor rows. e == 0: wave 0 stages the anchor.
     C4_S_CMP_EQ_U32      20, R_IMM(0)
     C4_S_CBRANCH_SCC1    .wg0_pred_dma
     C4_S_CMP_LT_U32      21, R_IMM(2)
     C4_S_CBRANCH_SCC0    .wait_cb
     PF_V_MIN_U32         V_DA_P, 19, V_DA_P
     C4_V_MAD_U32_U24     V_DA_P, R_VSRC(V_DA_P), 32, R_VSRC(V_T16)
-    C4_S_ADD_U32_LIT     S_M0, 28, L_PRED
-    C4_S_NOP             0
-    GLOBAL_LOAD_LDS_DWORDX4 V_DA_P, 14, 0           ; pred_cb -> L_PRED + w*1024
+    STAGE_ROWS           V_DA_P, 14, V_TID16, L_PRED
     C4_S_BRANCH          .wait_cb
 
 .wg0_pred_dma:
@@ -235,9 +231,7 @@ times (256 - 64) db 0
     C4_S_CSELECT_B32     29, 26, R_IMM(0)
     C4_S_LSHL_B32        29, 29, R_IMM(9)
     C4_V_ADD_U32         V_TMP, 29, V_T16
-    C4_S_MOV_B32_LIT     S_M0, L_PRED
-    C4_S_NOP             0
-    GLOBAL_LOAD_LDS_DWORDX4 V_TMP, 14, 0            ; pred_cb[clamp(anchor)] -> L_PRED
+    STAGE_ROWS           V_TMP, 14, V_WOFF, L_PRED
     C4_V_MOV_B32         V_TMP, 26
     C4_S_MOV_B32         S_EXEC_LO, R_IMM(1)
     C4_S_MOV_B32         S_EXEC_HI, R_IMM(0)

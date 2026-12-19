@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_lmhead_q4_0_b1_r128.asm - CDNA4 (gfx950) Chunked R=128
+; qwen4/kernels/k_lmhead_q4_0_b1_r128.asm - CDNA3 (gfx942) Chunked R=128
 ; Q4_0 x Q8_1 LM Head (B=1 token, K=2048) + Fused Local Argmax
 ; (perf pass: deep row prefetch + reduce-scatter row sums).
 ;
@@ -9,10 +9,10 @@
 ;     g+1 .. g+3 (24 rows, 27 KiB) are in flight. A buffer is unpacked into U
 ;     first, then refilled at once with group g+3.
 ;   - The 8 per-lane partials P[row] are summed over the 64 lanes by a
-;     reduce-scatter (permlane32 / permlane16 swaps, bank-masked DPP row_ror,
+;     reduce-scatter (XOR 32/16 shuffles, bank-masked DPP row_ror,
 ;     quad allreduce). Result: lane L holds row L >> 3 of the group.
 ;   - Running argmax per lane (strict '>', rows ascending), then an 8-way
-;     (value desc, index asc) reduction (row_ror 8, permlane16, permlane32):
+;     (value desc, index asc) reduction (row_ror 8, XOR 16, XOR 32):
 ;     first index of the max, as the gfx1201 LDS tree. No LDS, no barrier.
 ;   - Rows past n_rows (partial last chunk) load row n_rows-1 (no OOB read);
 ;     their copies lose every tie to the real row (higher index).
@@ -29,6 +29,7 @@
 ; ============================================================================
 bits 64
 %include "cdna3_gfx942.inc"
+%include "reduce_scatter.inc"
 
 CDNA4_KERNEL_DESC 256, 48, 1024, 222, 58, 0x80
 times (256 - 64) db 0
@@ -240,24 +241,9 @@ times (256 - 64) db 0
 %endrep
 
     ; --- reduce-scatter over 64 lanes (8 values) ---
-    C4_HAZ_DPP
-%assign _i 0
-%rep 4
-    C4_V_PERMLANE32_SWAP_B32 (V_P + _i), (V_P + _i + 4)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 4
-    C4_V_ADD_F32         (V_P + _i), R_VSRC(V_P + _i), (V_P + _i + 4)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-    C4_V_PERMLANE16_SWAP_B32 V_P + 0, V_P + 2
-    C4_V_PERMLANE16_SWAP_B32 V_P + 1, V_P + 3
-    C4_HAZ_DPP
-    C4_V_ADD_F32         V_P + 0, R_VSRC(V_P + 0), V_P + 2
-    C4_V_ADD_F32         V_P + 1, R_VSRC(V_P + 1), V_P + 3
+    ; The unpacked weights are dead after the last dot, before any refill into V_ULO.
+    QWEN_RS_ADD_F32      32, V_P, 4, 0, V_ULO
+    QWEN_RS_ADD_F32      16, V_P, 2, 0, V_ULO
     C4_HAZ_DPP
     C4_VOP2_DPP          C4_RED_ADD_F32, V_P + 0, V_P + 0, V_P + 0, DPP_ROW_ROR(8), 0xF, 0x3, 0
     C4_VOP2_DPP          C4_RED_ADD_F32, V_P + 0, V_P + 1, V_P + 1, DPP_ROW_ROR(8), 0xF, 0xC, 0
@@ -288,32 +274,23 @@ times (256 - 64) db 0
     C4_S_CMP_LT_U32      28, 18
     C4_S_CBRANCH_SCC1    .loop
 
-    ; ===== best of the 8 lane groups: row_ror 8, permlane16, permlane32 =====
+    ; Only lane 0 stores. Each stage compares self to the next group,
+    ; preserving the low-half tie break (lower index) in LEXMAX.
     C4_HAZ_DPP
     C4_V_MOV_B32_DPP     V_T, V_BV, DPP_ROW_ROR(8)
     C4_V_MOV_B32_DPP     V_T + 1, V_BI, DPP_ROW_ROR(8)
     C4_HAZ_DPP
     LEXMAX               V_BV, V_BI, V_T, V_T + 1
-%assign _s 0
-%rep 2
-    C4_V_MOV_B32         V_T,     R_VSRC(V_BV)
-    C4_V_MOV_B32         V_T + 1, R_VSRC(V_BV)
-    C4_V_MOV_B32         V_T + 2, R_VSRC(V_BI)
-    C4_V_MOV_B32         V_T + 3, R_VSRC(V_BI)
-    C4_HAZ_DPP
-    %if _s == 0
-        C4_V_PERMLANE16_SWAP_B32 V_T,     V_T + 1
-        C4_V_PERMLANE16_SWAP_B32 V_T + 2, V_T + 3
-    %else
-        C4_V_PERMLANE32_SWAP_B32 V_T,     V_T + 1
-        C4_V_PERMLANE32_SWAP_B32 V_T + 2, V_T + 3
-    %endif
-    C4_HAZ_DPP
-    C4_V_MOV_B32         V_BV, R_VSRC(V_T)
-    C4_V_MOV_B32         V_BI, R_VSRC(V_T + 2)
-    LEXMAX               V_BV, V_BI, V_T + 1, V_T + 3
-%assign _s (_s + 1)
-%endrep
+    C4_DS_SWIZZLE_B32    V_T, V_BV, C4_SWIZZLE_XOR(16)
+    C4_DS_SWIZZLE_B32    V_T + 1, V_BI, C4_SWIZZLE_XOR(16)
+    C4_S_WAITCNT_LGKMCNT 0
+    LEXMAX               V_BV, V_BI, V_T, V_T + 1
+    C4_V_XOR_B32         V_T + 2, R_IMM(32), 0
+    C4_V_LSHLREV_B32     V_T + 2, R_IMM(2), V_T + 2
+    C4_DS_BPERMUTE_B32   V_T, V_T + 2, V_BV
+    C4_DS_BPERMUTE_B32   V_T + 1, V_T + 2, V_BI
+    C4_S_WAITCNT_LGKMCNT 0
+    LEXMAX               V_BV, V_BI, V_T, V_T + 1
 
     ; lane 0 stores partials[tgid]
     C4_V_CMP_EQ_U32      R_IMM(0), 0

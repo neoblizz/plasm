@@ -1,10 +1,10 @@
 ; ============================================================================
-; qwen4/kernels/k_df_absorb_v3.asm - CDNA4 (gfx950) Zero-LDS MFMA_Q8_128
+; qwen4/kernels/k_df_absorb_v3.asm - CDNA3 (gfx942) MFMA_Q8_128
 ; Fused ON-THE-FLY TAPS_F32->LDS_Q8_1 + FC_PROJ (2048x10240) + NORM +
 ; ABS_KV (2560x2048) + PER-LAYER KV_RING!
 ;
-; Eliminates k_quant_q8_1 dispatch (4.12 us in engine!) with ZERO Stage-0
-; global barrier and ZERO DF_ST_TAPSQ global buffer!
+; The engine quantizes the taps in-register. For bitwise validation only,
+; DF_SPLIT_INPUT reads pre-quantized Q8_1 from k_quant_q8_1 at +0x18.
 ;   - Each FC_PROJ wave loads its 128-col chunk of TAPS f32 (320 KiB total ->
 ;     100% L2 hit, overlapped with 2-deep W_fc HBM loads!), quantizes 4 Q8_1
 ;     blocks in-register via 8-lane DPP (bit-exact to k_quant_q8_1, skipping
@@ -14,7 +14,7 @@
 ;   - Stage 2 (8 norm WGs at loc==20, ALL on physical XCD 4!) uses XCD-4 local
 ;     CPOL_SC0 arrive on +0x0400 -> 1 SINGLE MALL atomic on sig_norm (+0x2000)!
 ;
-; Kernarg (104 B <= 128 B, IDENTICAL layout to v2 except +0x18 is taps_f32!):
+; Kernarg (104 B):
 ;   +0x00 u64 k_ring      bf16 [5][2048][2][128] (layer stride 2 MiB)
 ;   +0x08 u64 v_ring      bf16 [5][2048][2][128] (layer stride 2 MiB)
 ;   +0x10 u64 W_fc_mfma   MFMA_Q8_128 [2048][10240] (flags=0)
@@ -47,12 +47,20 @@ bits 64
     C4_V_BFE_U32         %2, R_VSRC(%1), R_IMM(16), R_IMM(1)
     C4_V_ADD3_U32        %1, R_VSRC(%1), R_VSRC(%2), 24
 %endmacro
+%ifdef DF_SPLIT_INPUT
+%define TAPS_STEP 160
+%macro ISSUE_TAPS4 3
+    ISSUE_X128_COAL      %1, %2, V_XL_T, %3, 0, 0
+%endmacro
+%else
+%define TAPS_STEP 512
 %macro ISSUE_TAPS4 3                    ; v_tf(16,even), v_xl_m, s_tptr
     C4_GLOBAL_LOAD_DWORDX4 (%1) + 0,  %2, %3, 0,   0
     C4_GLOBAL_LOAD_DWORDX4 (%1) + 4,  %2, %3, 128, 0
     C4_GLOBAL_LOAD_DWORDX4 (%1) + 8,  %2, %3, 256, 0
     C4_GLOBAL_LOAD_DWORDX4 (%1) + 12, %2, %3, 384, 0
 %endmacro
+%endif
 
 CDNA4_KERNEL_DESC 256, 104, 10240, 112, 80, 0x80
 times (256 - 64) db 0
@@ -113,6 +121,10 @@ times (256 - 64) db 0
     C4_V_LSHLREV_B32     V_L16, R_IMM(4), V_LANE
     C4_V_LSHLREV_B32     V_R8,  R_IMM(3), V_R
 
+%ifdef DF_SPLIT_INPUT
+    C4_S_MOV_B32_LIT     42, 12800
+    SETUP_X128_COAL      V_XL_M, V_XL_T, V_XSW_M, V_XSW_T, V_XSR_Q, V_XSR_D, 42, 18, V_LANE, V_R, V_G, V_T, 40
+%else
     ; Precompute on-the-fly TAPS f32 -> wave-private LDS (1280 B/wave) addrs:
     ;   tok = lane >> 3 (0..7), sub = lane & 7 (0..7)
     ;   V_XL_M  = tok * 40960 + sub * 16 (TAPS f32 load offset; +0/+128/+256/+384 for blk 0..3)
@@ -145,6 +157,7 @@ times (256 - 64) db 0
     C4_S_MOV_B32_LIT     41, 640
     C4_V_MUL_LO_U32      V_XSR_D, R_VSRC(V_T + 0), 41
     C4_V_ADD_U32         V_XSR_D, 40, V_XSR_D       ; wave_lds + (g&1)*640
+%endif
 
     C4_S_WAITCNT_LGKMCNT 0
 
@@ -155,9 +168,13 @@ times (256 - 64) db 0
     C4_S_ADD_U32         26, 26, 18
     C4_S_MUL_I32         26, 26, R_IMM(5)           ; start_kc (0..75)
 
+%ifdef DF_SPLIT_INPUT
+    C4_S_MUL_I32_LIT     27, 26, TAPS_STEP
+%else
     C4_S_LSHL_B32        27, 26, R_IMM(9)           ; start_kc * 512 (128 floats = 512 B/chunk)
+%endif
     C4_S_ADD_U32         8,  6, 27
-    C4_S_ADDC_U32        9,  7, R_IMM(0)            ; s[8:9] = taps_f32 + start_kc*512
+    C4_S_ADDC_U32        9,  7, R_IMM(0)
 
     C4_S_MUL_I32_LIT     28, 25, 80
     C4_S_ADD_U32         28, 28, 26
@@ -170,7 +187,7 @@ times (256 - 64) db 0
     ; Prologue: load W0 + TAPS0 (vmcnt(0)-only 2-deep pipeline: ZERO out-of-order VMEM risk!)
     ISSUE_W128           V_W0, V_SC0, 30, V_L16, V_R8
     ISSUE_TAPS4          V_TF, V_XL_M, 8
-    C4_S_ADD_U32_LIT     8,  8,  512
+    C4_S_ADD_U32_LIT     8,  8,  TAPS_STEP
     C4_S_ADDC_U32        9,  9,  R_IMM(0)
     C4_S_ADD_U32_LIT     30, 30, 2176
     C4_S_ADDC_U32        31, 31, R_IMM(0)
@@ -193,7 +210,7 @@ times (256 - 64) db 0
     C4_S_WAITCNT_LGKMCNT 0
     READ_X128_Q_LDS      V_XQ, V_XSR_Q
     ISSUE_TAPS4          V_TF, V_XL_M, 8            ; prefetch TAPS_B (overlaps with MFMA_A!)
-    C4_S_ADD_U32_LIT     8,  8,  512
+    C4_S_ADD_U32_LIT     8,  8,  TAPS_STEP
     C4_S_ADDC_U32        9,  9,  R_IMM(0)
     C4_S_WAITCNT_LGKMCNT 0
     MFMA_4BLK_LDS_ACC    V_ACC, V_XQ, V_W0, V_SC0, V_XSR_D, V_D, V_DX, V_DW, V_T
@@ -209,7 +226,7 @@ times (256 - 64) db 0
     C4_S_WAITCNT_LGKMCNT 0
     READ_X128_Q_LDS      V_XQ, V_XSR_Q
     ISSUE_TAPS4          V_TF, V_XL_M, 8            ; prefetch next TAPS_A (chunks 2, 4; overlaps with MFMA_B!)
-    C4_S_ADD_U32_LIT     8,  8,  512
+    C4_S_ADD_U32_LIT     8,  8,  TAPS_STEP
     C4_S_ADDC_U32        9,  9,  R_IMM(0)
     C4_S_WAITCNT_LGKMCNT 0
     MFMA_4BLK_LDS_ACC    V_ACC, V_XQ, V_W1, V_SC1, V_XSR_D, V_D, V_DX, V_DW, V_T
@@ -233,6 +250,9 @@ times (256 - 64) db 0
 ; Interleaves all 4 blocks: ZERO C4_HAZ_DPP stalls, 1 C4_HAZ_TRANS, constants loaded ONCE!
 ; Preserves s[8:9], s[30:31], s48, s49, s[44:45], V_ACC, V_W0/1, V_SC0/1, v0..v11!
 .quant_taps4:
+%ifdef DF_SPLIT_INPUT
+    STORE_X128_LDS       V_TF, V_XSW_M, V_XSW_T
+%else
     ; 1) Compute local 4-element abs-max for all 4 blocks -> V_DX[0..3]
     C4_S_MOV_B32_LIT     42, 0x7FFFFFFF
 %assign _b 0
@@ -320,6 +340,7 @@ times (256 - 64) db 0
     C4_DS_WRITE_B32      V_XSW_T, V_T + 2, 80
     C4_DS_WRITE_B32      V_XSW_T, V_T + 3, 120
     C4_S_MOV_B64         S_EXEC, 46
+%endif
     C4_S_CMP_EQ_U32      49, R_IMM(0)
     C4_S_CBRANCH_SCC1    .ret_q0
     C4_S_CMP_EQ_U32      49, R_IMM(1)

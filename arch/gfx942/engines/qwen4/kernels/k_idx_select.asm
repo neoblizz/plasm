@@ -1,10 +1,10 @@
 ; ============================================================================
-; qwen4/kernels/k_idx_select.asm - CDNA4 (gfx950) QSA indexer block selection
+; qwen4/kernels/k_idx_select.asm - CDNA3 (gfx942) QSA indexer block selection
 ; (FP8 + Q4_MAX_SEQ 8192 builds).
 ;
 ; Token tok of the dispatch is at p = base_pos + tok and sees V = (p + 1) >> 2 complete
 ; blocks. V <= 512 (p + 1 <= 2051): dense, WG 0 writes mask.V = 0. Else:
-;   score_j = sum_h relu(q_h . kc_j) for j < V (fp8 e4m3 MFMA 16x16x128, f32; the
+;   score_j = sum_h relu(q_h . kc_j) for j < V (fp8 e4m3fnuz MFMA 16x16x128, f32; the
 ;   1 / sqrt(128) scale does not change the order and is left out), then the last
 ;   arriving WG of the token selects the top 512 blocks: radix select (4 x 8 bits) on
 ;   key = f32 bits + 1 (0 = block j >= V); ties at the threshold: lowest j first.
@@ -78,7 +78,7 @@ times (256 - 64) db 0
     C4_GLOBAL_LOAD_DWORDX4 16, 5, 22, 0, 0
     C4_GLOBAL_LOAD_DWORDX4 20, 5, 22, 64, 0
     C4_S_WAITCNT_VMCNT   0
-    C4_V_MFMA_F32_16X16X128_FP8 24, 8, 16, R_IMM(0) ; lane l, v[24 + i] = D[4 (l >> 4) + i][l & 15]
+    C4_MFMA_F32_16X16X128_FP8_X 24, 8, 16, R_IMM(0) ; lane l, v[24 + i] = D[4 (l >> 4) + i][l & 15]
     C4_HAZ_MFMA_F8
 %assign _i 0
 %rep 4

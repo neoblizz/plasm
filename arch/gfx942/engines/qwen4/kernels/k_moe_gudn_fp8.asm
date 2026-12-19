@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_gudn_fp8.asm - CDNA4 (gfx950) single-dispatch fused
+; qwen4/kernels/k_moe_gudn_fp8.asm - CDNA3 (gfx942) single-dispatch fused
 ; FP8 MoE Gate+Up+SwiGLU + Down+WeightedSum for B = 4 verify (v2).
 ;
 ; Architecture:
@@ -218,8 +218,8 @@ bits 64
     C4_DS_READ_B128      120, 15, LDS_HS
     C4_DS_READ_B32       7,   16, LDS_TW
     C4_S_WAITCNT_LGKMCNT 0
-    C4_V_MFMA_F32_16X16X128_FP8 112, (%2),       96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, ((%2) + 8), 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, (%2),       96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, ((%2) + 8), 104, R_IMM(0)
     C4_V_CMP_EQ_U32      R_IMM(1), 13
     C4_HAZ_VALU_SGPR
     C4_V_CNDMASK_B32     7, R_IMM(0), 7             ; topk_w or 0
@@ -242,8 +242,8 @@ bits 64
 %assign _i (_i + 1)
 %endrep
     C4_S_WAITCNT_LGKMCNT 0
-    C4_V_MFMA_F32_16X16X128_FP8 112, ((%2) + 16), 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, ((%2) + 24), 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, ((%2) + 16), 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, ((%2) + 24), 104, R_IMM(0)
     C4_HAZ_MFMA_F8
 %assign _i 0
 %rep 4
@@ -343,10 +343,10 @@ times (256 - 64) db 0
     ; --- Quarter 0 (blocks 0..3): issue all 16 W loads + x[0..1] in one burst ---
     P1_LOAD_Q            0
     C4_S_WAITCNT         0, 0                       ; wait lgkm + vm
-    C4_V_MFMA_F32_16X16X128_FP8 112, 32, 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, 64, 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 120, 40, 104, R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 124, 72, 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, 32, 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, 64, 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 120, 40, 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 124, 72, 104, R_IMM(0)
     C4_V_MUL_F32         24, 32, 16                 ; gs0 * xs0
     C4_V_MUL_F32         25, 40, 16                 ; us0 * xs0
     C4_V_MUL_F32         26, 33, 17                 ; gs1 * xs1
@@ -365,10 +365,10 @@ times (256 - 64) db 0
 %assign _i (_i + 1)
 %endrep
     C4_S_WAITCNT_VMCNT   0
-    C4_V_MFMA_F32_16X16X128_FP8 112, 48, 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, 80, 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 120, 56, 104, R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 124, 88, 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, 48, 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, 80, 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 120, 56, 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 124, 88, 104, R_IMM(0)
     C4_V_MUL_F32         24, 34, 18                 ; gs2 * xs2
     C4_V_MUL_F32         25, 42, 18                 ; us2 * xs2
     C4_V_MUL_F32         26, 35, 19                 ; gs3 * xs3
@@ -387,10 +387,10 @@ times (256 - 64) db 0
 
     ; --- Quarter 1 (blocks 4..7) ---
     C4_S_WAITCNT_VMCNT   0
-    C4_V_MFMA_F32_16X16X128_FP8 112, 32, 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, 64, 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 120, 40, 104, R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 124, 72, 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, 32, 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, 64, 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 120, 40, 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 124, 72, 104, R_IMM(0)
     C4_V_MUL_F32         24, 36, 20                 ; gs4 * xs4
     C4_V_MUL_F32         25, 44, 20                 ; us4 * xs4
     C4_V_MUL_F32         26, 37, 21                 ; gs5 * xs5
@@ -409,10 +409,10 @@ times (256 - 64) db 0
 %assign _i (_i + 1)
 %endrep
     C4_S_WAITCNT_VMCNT   0
-    C4_V_MFMA_F32_16X16X128_FP8 112, 48, 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, 80, 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 120, 56, 104, R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 124, 88, 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, 48, 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, 80, 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 120, 56, 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 124, 88, 104, R_IMM(0)
     C4_V_MUL_F32         24, 38, 22                 ; gs6 * xs6
     C4_V_MUL_F32         25, 46, 22                 ; us6 * xs6
     C4_V_MUL_F32         26, 39, 23                 ; gs7 * xs7

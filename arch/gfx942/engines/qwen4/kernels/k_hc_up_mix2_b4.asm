@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_hc_up_mix2_b4.asm - CDNA4 (gfx950) HC up + mix, B = 4, after
+; qwen4/kernels/k_hc_up_mix2_b4.asm - CDNA3 (gfx942) HC up + mix, B = 4, after
 ;   k_hc_dn_b4 (split-K partials). Replaces k_hc_up_mix_b4 in the B=4 path.
 ;
 ; Per token t (same math and summation order as k_scale_silu + the up GEMV +
@@ -23,7 +23,7 @@
 ;   (f0 + f1) + (f2 + f3) over its four 8-byte sub-dots, then 3 DPP steps
 ;   (quad pairs, quad halves, half-row mirror) sum the 8 blocks: the same
 ;   balanced tree as the 32-lane sum of k_hc_up_mix_b4. The sigmoids of the 4
-;   streams are brought to the c = 0 lanes (row_shl 8 / permlane16 swap) for
+;   streams are brought to the c = 0 lanes (row_shl 8 / XOR 16) for
 ;   the fma chain in stream order. All global loads are issued before the
 ;   first wait. Waves 0 and 1 quantize cur (2 tokens each) from LDS.
 ;
@@ -317,10 +317,10 @@ times (256 - 64) db 0
 %endrep
     C4_HAZ_TRANS
     ; streams 1..3 -> c = 0 lanes: T1 = row_shl 8 (sig); B2 = sig with rows 0/1
-    ; swapped (permlane16 swap); T3 = row_shl 8 (B2)
+    ; exchanged (lane XOR 16); T3 = row_shl 8 (B2)
 %assign _t 0
 %rep 4
-    C4_V_MOV_B32         (V_B2 + _t), R_VSRC(V_G + _t)
+    C4_DS_SWIZZLE_B32    (V_B2 + _t), (V_G + _t), C4_SWIZZLE_XOR(16)
 %assign _t (_t + 1)
 %endrep
     C4_HAZ_DPP
@@ -329,11 +329,7 @@ times (256 - 64) db 0
     C4_VOP1_DPP          0x01, (V_T1 + _t), (V_G + _t), DPP_ROW_SHL(8), 0xF, 0xF, 0
 %assign _t (_t + 1)
 %endrep
-%assign _t 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 (V_G + _t), (V_B2 + _t)
-%assign _t (_t + 1)
-%endrep
+    C4_S_WAITCNT_LGKMCNT 0
     C4_HAZ_DPP
 %assign _t 0
 %rep 4

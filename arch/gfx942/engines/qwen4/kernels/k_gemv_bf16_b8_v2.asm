@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_bf16_b8_v2.asm - CDNA4 (gfx950) Register-Resident-X
+; qwen4/kernels/k_gemv_bf16_b8_v2.asm - CDNA3 (gfx942) Register-Resident-X
 ; High-BW BF16 GEMV + Fused Dual-Matrix (qkvz+ssm_ba) + LM Head (B = 1..8).
 ;
 ; Key architectural wins over k_gemv_bf16_b8 / k_gemv_bf16_b8_fast:
@@ -12,8 +12,8 @@
 ;   3. 100% coalesced 1024-byte-per-row W loads (global_load_dwordx4 across
 ;      64 lanes = 8 contiguous 128B cache lines per row, CPOL_NT so cold W
 ;      never evicts shared X from L2!). ZERO W-LDS transpose!
-;   4. Pure register-to-register v_dot2c_f32_bf16 (RG=2 rows x 8 tokens = 16
-;      accumulators -> exact 64-lane DPP/permlane reduce-scatter, ZERO LDS!)
+;   4. Pure register-to-register packed f32 FMA (RG=2 rows x 8 tokens = 16
+;      accumulators -> exact 64-lane DPP/DS reduce-scatter, ZERO LDS!)
 ;      with 4-deep W prefetch (6-8 KiB in flight/wave, 96 VGPRs = 5 WGs/CU).
 ;   5. Zero-tail M2 fusion (e.g. ssm_ba 64x2048 fused into qkvz 12288x2048):
 ;      distributes M2 in 2-row slices across WGs 0..(M2/2 - 1) so all 256 CUs
@@ -48,7 +48,7 @@
 ; ============================================================================
 bits 64
 %include "cdna3_gfx942.inc"
-%include "c4_extra_bf16.inc"
+%include "bf16_gemv.inc"
 
 %ifndef KSPLIT
 %define KSPLIT 4
@@ -142,55 +142,7 @@ times (256 - 64) db 0
 %endmacro
 
 %macro COMPUTE_W2 1
-%assign %%d 0
-%rep 4
-  %assign %%t 0
-  %rep 8
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 2 + 0), R_VSRC(%1 + 0 + %%d), (V_X + %%t * 4 + %%d)
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 2 + 1), R_VSRC(%1 + 4 + %%d), (V_X + %%t * 4 + %%d)
-  %assign %%t (%%t + 1)
-  %endrep
-%assign %%d (%%d + 1)
-%endrep
-%endmacro
-
-%macro REDUCE16 0
-    C4_HAZ_DOT
-%assign %%i 0
-%rep 8
-    C4_V_PERMLANE32_SWAP_B32 (V_ACC + %%i), (V_ACC + %%i + 8)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 8
-    C4_V_ADD_F32         (V_ACC + %%i), R_VSRC(V_ACC + %%i), (V_ACC + %%i + 8)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 (V_ACC + %%i), (V_ACC + %%i + 4)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 4
-    C4_V_ADD_F32         (V_ACC + %%i), R_VSRC(V_ACC + %%i), (V_ACC + %%i + 4)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 0, V_ACC + 0, DPP_ROW_ROR(8), 0xF, 0x3, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 1, V_ACC + 1, V_ACC + 1, DPP_ROW_ROR(8), 0xF, 0x3, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 2, V_ACC + 2, DPP_ROW_ROR(8), 0xF, 0xC, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 1, V_ACC + 3, V_ACC + 3, DPP_ROW_ROR(8), 0xF, 0xC, 0
-    C4_HAZ_DPP
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 0, V_ACC + 0, DPP_ROW_ROR(12), 0xF, 0x5, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 1, V_ACC + 1, DPP_ROW_ROR(4),  0xF, 0xA, 0
-    C4_HAZ_DPP
-    C4_V_ADD_F32_DPP     V_ACC, V_ACC, V_ACC, DPP_QUAD_PERM(1,0,3,2)
-    C4_HAZ_DPP
-    C4_V_ADD_F32_DPP     V_ACC, V_ACC, V_ACC, DPP_QUAD_PERM(2,3,0,1)
+    BF16_GEMV_TILE       %1, 2, 1
 %endmacro
 
 %macro STORE_LDS_PARTIAL 0
@@ -223,10 +175,10 @@ times (256 - 64) db 0
 %endmacro
 
 %macro CVT_X_TOK 2
-    C4_V_CVT_PK_BF16_F32 (%1 + 0), R_VSRC(%2 + 0), R_VSRC(%2 + 1)
-    C4_V_CVT_PK_BF16_F32 (%1 + 1), R_VSRC(%2 + 2), R_VSRC(%2 + 3)
-    C4_V_CVT_PK_BF16_F32 (%1 + 2), R_VSRC(%2 + 4), R_VSRC(%2 + 5)
-    C4_V_CVT_PK_BF16_F32 (%1 + 3), R_VSRC(%2 + 6), R_VSRC(%2 + 7)
+    C4_CVT_PK_BF16_F32_X (%1 + 0), R_VSRC(%2 + 0), R_VSRC(%2 + 1), 14, 15
+    C4_CVT_PK_BF16_F32_X (%1 + 1), R_VSRC(%2 + 2), R_VSRC(%2 + 3), 14, 15
+    C4_CVT_PK_BF16_F32_X (%1 + 2), R_VSRC(%2 + 4), R_VSRC(%2 + 5), 14, 15
+    C4_CVT_PK_BF16_F32_X (%1 + 3), R_VSRC(%2 + 6), R_VSRC(%2 + 7), 14, 15
 %endmacro
 
 ; ============================================================================

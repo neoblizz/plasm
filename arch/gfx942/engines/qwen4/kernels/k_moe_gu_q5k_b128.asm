@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_gu_q5k_b128.asm - CDNA4 (gfx950) MoE Gate+Up+SwiGLU Q5_K,
+; qwen4/kernels/k_moe_gu_q5k_b128.asm - CDNA3 (gfx942) MoE Gate+Up+SwiGLU Q5_K,
 ; B=4 verify batch, deduplicated experts, with fused Q8_1 output for MoE down.
 ; Kernarg (72 B): the 64 B of k_moe_gu_q5k.asm + one pointer:
 ;   +0 out f32 [t][slot][512], +8 W_gate, +16 W_up, +24 x (Q8_1 [t][K]),
@@ -302,19 +302,7 @@ times (256 - 64) db 0
     Q5K_ROW              3
     C4_S_MOV_B32         53, R_IMM(0)
 
-    ; v112..v115 = row partials (lanes 0..31 gate, 32..63 up)
-    C4_HAZ_DPP
-    C4_V_PERMLANE16_SWAP_B32 112, 113
-    C4_V_PERMLANE16_SWAP_B32 114, 115
-    C4_HAZ_DPP
-    C4_V_ADD_F32         112, R_VSRC(112), 113
-    C4_V_ADD_F32         114, R_VSRC(114), 115
-    C4_ROW16_SUM_F32     112, 116
-    C4_ROW16_SUM_F32     114, 116
-    C4_HAZ_DPP
-    C4_V_PERMLANE32_SWAP_B32 112, 114
-    C4_HAZ_DPP
-    MOE_SILU_MUL         112, 114, 116              ; row r = lane >> 4
+    MOE_GU_REDUCE_4      112
 
     ; lanes 0, 16, 32, 48 (row r = lane >> 4): f32 out and LDS value
     C4_S_AND_B32         36, 35, R_IMM(7)           ; slot

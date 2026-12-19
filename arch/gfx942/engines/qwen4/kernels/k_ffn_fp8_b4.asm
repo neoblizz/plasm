@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_ffn_fp8_b4.asm - CDNA4 (gfx950) Ultra-Low-Latency 1-Dispatch
+; qwen4/kernels/k_ffn_fp8_b4.asm - CDNA3 (gfx942) Ultra-Low-Latency 1-Dispatch
 ; 256-WG Mega-Fused Native B=4 FP8 MoE + Shared-Expert FFN (B = 4, U <= 32).
 ;
 ; Strictly for the FP8 MTP_K=3 (B = 4) verify path. Replaces 5 separate
@@ -59,7 +59,7 @@
 ;   +0x80 u64 bar_ctr       barrier counters (uses +0xA00..+0xE84, zeroed once)
 ;
 ; Launch: grid_x = 256 * 512, block_x = 512, lds_bytes = 34816
-; Resource budget: NVGPR = 128, NSGPR = 88, LDS = 34816 B (2 WGs/CU on MI355X)
+; Resource budget: NVGPR = 132, NSGPR = 88, LDS = 34816 B (2 WGs/CU on MI355X)
 ; ============================================================================
 bits 64
 %include "moe_common.inc"
@@ -127,10 +127,6 @@ bits 64
 
 %macro C4_S_LSHL_B64 3
     C4_SOP2 0x1D, %1, %2, %3
-%endmacro
-
-%macro C4_V_DOT2C_F32_BF16 3
-    C4_VOP2 0x16, %1, %2, %3
 %endmacro
 
 %macro C4_S_MEMREALTIME 1
@@ -474,8 +470,8 @@ bits 64
     C4_DS_READ_B128      120, 15, LDS_HS
     C4_DS_READ_B32       7,   16, LDS_TW
     C4_S_WAITCNT_LGKMCNT 0
-    C4_V_MFMA_F32_16X16X128_FP8 112, (%1),       96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, ((%1) + 8), 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, (%1),       96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, ((%1) + 8), 104, R_IMM(0)
     C4_V_CMP_EQ_U32      R_IMM(1), 13
     C4_HAZ_VALU_SGPR
     C4_V_CNDMASK_B32     7, R_IMM(0), 7
@@ -497,8 +493,8 @@ bits 64
 %assign _i (_i + 1)
 %endrep
     C4_S_WAITCNT_LGKMCNT 0
-    C4_V_MFMA_F32_16X16X128_FP8 112, ((%1) + 16), 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, ((%1) + 24), 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, ((%1) + 16), 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, ((%1) + 24), 104, R_IMM(0)
     C4_HAZ_MFMA_F8
 %assign _i 0
 %rep 4
@@ -509,7 +505,7 @@ bits 64
 %%done:
 %endmacro
 
-CDNA4_KERNEL_DESC 256, 144, LDS_BYTES, 128, 88, 0x80
+CDNA4_KERNEL_DESC 256, 144, LDS_BYTES, 132, 88, 0x80
 times (256 - 64) db 0
 
 ; ============================================================================
@@ -547,7 +543,7 @@ times (256 - 64) db 0
 ; ============================================================================
     C4_S_MOV_B32_LIT     28, 32
     C4_S_CMP_LT_U32      2, 28
-    C4_S_CBRANCH_SCC1    .s1_rtrbf                  ; 0..31   : 32-WG 1-wave/row dot2c RTRBF (4/XCD)!
+    C4_S_CBRANCH_SCC1    .s1_rtrbf                  ; 0..31   : 32-WG 1-wave/row BF16 dot RTRBF (4/XCD)!
     C4_S_MOV_B32_LIT     28, 128
     C4_S_CMP_GE_U32      2, 28
     C4_S_CBRANCH_SCC1    .s1_bf16_gemv              ; 128..255: 128-WG SHG + SHU (16/XCD)
@@ -563,7 +559,7 @@ times (256 - 64) db 0
     C4_S_BRANCH          .s3_prestage_xq            ; 76..127 : pre-stage XQ/XS (SH_ACT runs post-S3 on 82..85!)
 
 ; ============================================================================
-; STAGE 1A-RTR32: 32-WG 1-Wave/Row dot2c BF16 RTRBF (tgid 0..31 -> 256 rows!)
+; STAGE 1A-RTR32: 32-WG 1-Wave/Row BF16 dot RTRBF (tgid 0..31 -> 256 rows!)
 ;   - ZERO K-split, ZERO LDS transpose, ZERO 7-wave LDS reduction, ZERO atomics!
 ;   - All 4 W_rtr loads (4 KiB/row) + x[0..3] (16 KiB BF16) issued in ONE burst!
 ;   - Writes final logits[4][256] (4 KiB) directly to SCR_LOGITS_BASE!
@@ -600,14 +596,14 @@ times (256 - 64) db 0
     GLD_X4               64, 15, 8, 0
     GLD_X4               68, 15, 8, 16
     C4_S_WAITCNT_VMCNT   0
-    C4_V_CVT_PK_BF16_F32 48, R_VSRC(56), R_VSRC(57)
-    C4_V_CVT_PK_BF16_F32 49, R_VSRC(58), R_VSRC(59)
-    C4_V_CVT_PK_BF16_F32 50, R_VSRC(60), R_VSRC(61)
-    C4_V_CVT_PK_BF16_F32 51, R_VSRC(62), R_VSRC(63)
-    C4_V_CVT_PK_BF16_F32 52, R_VSRC(64), R_VSRC(65)
-    C4_V_CVT_PK_BF16_F32 53, R_VSRC(66), R_VSRC(67)
-    C4_V_CVT_PK_BF16_F32 54, R_VSRC(68), R_VSRC(69)
-    C4_V_CVT_PK_BF16_F32 55, R_VSRC(70), R_VSRC(71)
+    C4_CVT_PK_BF16_F32_X 48, R_VSRC(56), R_VSRC(57), 128, 129
+    C4_CVT_PK_BF16_F32_X 49, R_VSRC(58), R_VSRC(59), 128, 129
+    C4_CVT_PK_BF16_F32_X 50, R_VSRC(60), R_VSRC(61), 128, 129
+    C4_CVT_PK_BF16_F32_X 51, R_VSRC(62), R_VSRC(63), 128, 129
+    C4_CVT_PK_BF16_F32_X 52, R_VSRC(64), R_VSRC(65), 128, 129
+    C4_CVT_PK_BF16_F32_X 53, R_VSRC(66), R_VSRC(67), 128, 129
+    C4_CVT_PK_BF16_F32_X 54, R_VSRC(68), R_VSRC(69), 128, 129
+    C4_CVT_PK_BF16_F32_X 55, R_VSRC(70), R_VSRC(71), 128, 129
     C4_V_LSHLREV_B32     14, R_IMM(4), 0            ; tid * 16 for LDS store
 %endif
     C4_DS_WRITE_B128     14, 48, 0
@@ -618,7 +614,7 @@ times (256 - 64) db 0
     C4_V_MOV_B32         11, R_IMM(0)
     C4_S_WAITCNT_LGKMCNT 0
     C4_S_BARRIER
-    ; Double-buffered 4-chunk dot2c_f32_bf16 over K=2048 (64 VALU ops total!)
+    ; Double-buffered 4-chunk BF16 dot products over K=2048
     C4_DS_READ_B128      48, 4, (0 * 4096 + 0)
     C4_DS_READ_B128      52, 4, (1 * 4096 + 0)
     C4_DS_READ_B128      56, 4, (2 * 4096 + 0)
@@ -639,10 +635,10 @@ times (256 - 64) db 0
 %endif
 %assign _j 0
 %rep 4
-    C4_V_DOT2C_F32_BF16  8,  R_VSRC(_wb + _j), (_xb + 0  + _j)
-    C4_V_DOT2C_F32_BF16  9,  R_VSRC(_wb + _j), (_xb + 4  + _j)
-    C4_V_DOT2C_F32_BF16  10, R_VSRC(_wb + _j), (_xb + 8  + _j)
-    C4_V_DOT2C_F32_BF16  11, R_VSRC(_wb + _j), (_xb + 12 + _j)
+    C4_DOT2C_F32_BF16_X 8,  R_VSRC(_wb + _j), (_xb + 0  + _j), 128, 129
+    C4_DOT2C_F32_BF16_X 9,  R_VSRC(_wb + _j), (_xb + 4  + _j), 128, 129
+    C4_DOT2C_F32_BF16_X 10, R_VSRC(_wb + _j), (_xb + 8  + _j), 128, 129
+    C4_DOT2C_F32_BF16_X 11, R_VSRC(_wb + _j), (_xb + 12 + _j), 128, 129
 %assign _j (_j + 1)
 %endrep
 %assign _c (_c + 1)
@@ -810,10 +806,10 @@ times (256 - 64) db 0
 %rep 4
 %assign _xf (48 + 8 * _st)
 %assign _xb (80 + 4 * _st)
-    C4_V_CVT_PK_BF16_F32 (_xb + 0), R_VSRC(_xf + 0), R_VSRC(_xf + 1)
-    C4_V_CVT_PK_BF16_F32 (_xb + 1), R_VSRC(_xf + 2), R_VSRC(_xf + 3)
-    C4_V_CVT_PK_BF16_F32 (_xb + 2), R_VSRC(_xf + 4), R_VSRC(_xf + 5)
-    C4_V_CVT_PK_BF16_F32 (_xb + 3), R_VSRC(_xf + 6), R_VSRC(_xf + 7)
+    C4_CVT_PK_BF16_F32_X (_xb + 0), R_VSRC(_xf + 0), R_VSRC(_xf + 1), 128, 129
+    C4_CVT_PK_BF16_F32_X (_xb + 1), R_VSRC(_xf + 2), R_VSRC(_xf + 3), 128, 129
+    C4_CVT_PK_BF16_F32_X (_xb + 2), R_VSRC(_xf + 4), R_VSRC(_xf + 5), 128, 129
+    C4_CVT_PK_BF16_F32_X (_xb + 3), R_VSRC(_xf + 6), R_VSRC(_xf + 7), 128, 129
 %assign _st (_st + 1)
 %endrep
 %endif
@@ -825,15 +821,15 @@ times (256 - 64) db 0
     C4_DS_READ_B128      64, 15, 0
     C4_DS_READ_B128      68, 15, 64
     C4_S_WAITCNT_LGKMCNT 1
-    C4_V_MFMA_F32_16X16X32_BF16 8, R_VSRC(64), R_VSRC(80), R_VSRC(8)
+    C4_MFMA_F32_16X16X32_BF16_X 8, R_VSRC(64), R_VSRC(80), R_VSRC(8)
     C4_DS_READ_B128      64, 15, 128
     C4_S_WAITCNT_LGKMCNT 1
-    C4_V_MFMA_F32_16X16X32_BF16 8, R_VSRC(68), R_VSRC(84), R_VSRC(8)
+    C4_MFMA_F32_16X16X32_BF16_X 8, R_VSRC(68), R_VSRC(84), R_VSRC(8)
     C4_DS_READ_B128      68, 15, 192
     C4_S_WAITCNT_LGKMCNT 1
-    C4_V_MFMA_F32_16X16X32_BF16 8, R_VSRC(64), R_VSRC(88), R_VSRC(8)
+    C4_MFMA_F32_16X16X32_BF16_X 8, R_VSRC(64), R_VSRC(88), R_VSRC(8)
     C4_S_WAITCNT_LGKMCNT 0
-    C4_V_MFMA_F32_16X16X32_BF16 8, R_VSRC(68), R_VSRC(92), R_VSRC(8)
+    C4_MFMA_F32_16X16X32_BF16_X 8, R_VSRC(68), R_VSRC(92), R_VSRC(8)
     PF_HAZ_MFMA
 
     C4_S_BARRIER
@@ -1553,10 +1549,10 @@ times (256 - 64) db 0
 %else
     C4_S_WAITCNT         0, 0
 %endif
-    C4_V_MFMA_F32_16X16X128_FP8 112, (_wg + 0), 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, (_wu + 0), 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 120, (_wg + 8), 104, R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 124, (_wu + 8), 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, (_wg + 0), 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, (_wu + 0), 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 120, (_wg + 8), 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 124, (_wu + 8), 104, R_IMM(0)
     C4_V_MUL_F32         24, (32 + _b0), (16 + _b0)
     C4_V_MUL_F32         25, (40 + _b0), (16 + _b0)
     C4_V_MUL_F32         26, (32 + _b1), (16 + _b1)
@@ -1695,9 +1691,9 @@ times (256 - 64) db 0
     C4_S_MOV_B32_LIT     66, 0xFFFF0000
     C4_S_MOV_B32_LIT     67, 0x7FFFFFFF
     C4_S_MOV_B32_LIT     68, 0x2EDBE6FF             ; 1e-10 (exact IEEE-754 f32)
-    C4_S_MOV_B32_LIT     69, 0x3B124925             ; 1/448
-    C4_S_MOV_B32_LIT     70, 0x43E00000             ; 448.0
-    C4_S_MOV_B32_LIT     71, 0xC3E00000             ; -448.0
+    C4_S_MOV_B32_LIT     69, 0x3B888889             ; 1/240
+    C4_S_MOV_B32_LIT     70, 0x43700000             ; 240.0
+    C4_S_MOV_B32_LIT     71, 0xC3700000             ; -240.0
     C4_S_LSHL_B32        44, 32, R_IMM(8)           ; blk * 256 (BF16)
     C4_S_LSHL_B32        45, 32, R_IMM(7)           ; blk * 128 (FP8)
     C4_S_LSHL_B32        46, 32, R_IMM(2)           ; blk * 4   (scale)
@@ -1847,7 +1843,7 @@ times (256 - 64) db 0
     C4_V_MUL_F32         33, R_VSRC(33), 41
     C4_V_MUL_F32         32, R_VSRC(32), 36
     C4_V_MUL_F32         33, R_VSRC(33), 37
-    C4_V_CVT_PK_BF16_F32 42, R_VSRC(32), R_VSRC(33)
+    C4_CVT_PK_BF16_F32_X 42, R_VSRC(32), R_VSRC(33), 128, 129
     C4_GLOBAL_STORE_DWORD 17, 42, 16, 0, CPOL_SC1
 .p1_done_sync:
     C4_S_WAITCNT_VMCNT   0
@@ -2121,8 +2117,8 @@ times (256 - 64) db 0
     C4_V_MOV_B32         18, R_IMM(0)
     C4_V_MOV_B32         19, R_IMM(0)
     C4_S_WAITCNT_VMCNT   0
-    C4_V_MFMA_F32_16X16X32_BF16 16, R_VSRC(32), R_VSRC(40), R_VSRC(16)
-    C4_V_MFMA_F32_16X16X32_BF16 16, R_VSRC(36), R_VSRC(44), R_VSRC(16)
+    C4_MFMA_F32_16X16X32_BF16_X 16, R_VSRC(32), R_VSRC(40), R_VSRC(16)
+    C4_MFMA_F32_16X16X32_BF16_X 16, R_VSRC(36), R_VSRC(44), R_VSRC(16)
     PF_HAZ_MFMA
 
     ; Fused (out_shexp == 0) vs Separate (out_shexp != 0) epilogue

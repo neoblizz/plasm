@@ -1,12 +1,12 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_bf16_b4_m2.asm - CDNA4 (gfx950) Native B=4 Register-
-; Resident-X PIPE=3 v_dot2c BF16 Fused GEMV (qkvz + ssm_ba, B = 1..4).
+; qwen4/kernels/k_gemv_bf16_b4_m2.asm - CDNA3 (gfx942) Native B=4 Register-
+; Resident-X PIPE=3 packed f32 FMA BF16 Fused GEMV (qkvz + ssm_ba, B = 1..4).
 ;
 ; Native B=4 upgrade (replaces 2-dispatch BFX_CC2 + BFX_B4 AND beats MFMA):
 ;   1. Register-resident B=4 X fits in ONLY 16 VGPRs (v32..v47): ZERO W-LDS
 ;      staging, ZERO K-loop barriers, 100% compute efficiency on B=4!
 ;   2. PIPE=3 double/triple-buffered RG=4 W prefetch (12 dwordx4 W loads in
-;      flight, cold-HBM g=0..2 overlapped with X preload!), NVGPR=96 (5 WGs/CU),
+;      flight, cold-HBM g=0..2 overlapped with X preload!), NVGPR=100,
 ;      LDS = 4,096 B (17x smaller than MFMA's 70,656 B!).
 ;   3. Zero-overhead single-barrier M2 (ssm_ba, 64 rows) fusion: 64 XCD-
 ;      balanced WGs ((tgid & 3) == 0 -> 8 WGs/XCD) each compute 1 row of W2
@@ -41,7 +41,7 @@
 ; ============================================================================
 bits 64
 %include "cdna3_gfx942.inc"
-%include "c4_extra_bf16.inc"
+%include "bf16_gemv.inc"
 
 %ifndef X_BF16
 %define X_BF16      1
@@ -76,7 +76,8 @@ bits 64
 %define V_WB0       48                  ; v48..v63 (4 W rows, slot 0)
 %define V_WB1       64                  ; v64..v79 (4 W rows, slot 1)
 %define V_WB2       80                  ; v80..v95 (4 W rows, slot 2)
-%define NVGPR       96
+%define V_M2        96
+%define NVGPR       100
 %define NSGPR       64
 
 CDNA4_KERNEL_DESC 256, 96, LDS_SZ, NVGPR, NSGPR, 0x80
@@ -113,60 +114,8 @@ times (256 - 64) db 0
 %endrep
 %endmacro
 
-; ---- Compute 4 rows x 4 tokens = 16 accs (64 v_dot2c_f32_bf16) ----
 %macro COMPUTE_W4 1
-%assign %%d 0
-%rep 4
-  %assign %%t 0
-  %rep 4
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 4 + 0), R_VSRC(%1 + 0  + %%d), (V_X + %%t * 4 + %%d)
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 4 + 1), R_VSRC(%1 + 4  + %%d), (V_X + %%t * 4 + %%d)
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 4 + 2), R_VSRC(%1 + 8  + %%d), (V_X + %%t * 4 + %%d)
-    C4_V_DOT2C_F32_BF16  (V_ACC + %%t * 4 + 3), R_VSRC(%1 + 12 + %%d), (V_X + %%t * 4 + %%d)
-  %assign %%t (%%t + 1)
-  %endrep
-%assign %%d (%%d + 1)
-%endrep
-%endmacro
-
-; ---- Exact 64-lane reduce-scatter: lane L (L&3==0) gets sum(V_ACC[L>>2]) ----
-%macro REDUCE16 0
-    C4_HAZ_DOT
-%assign %%i 0
-%rep 8
-    C4_V_PERMLANE32_SWAP_B32 (V_ACC + %%i), (V_ACC + %%i + 8)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 8
-    C4_V_ADD_F32         (V_ACC + %%i), R_VSRC(V_ACC + %%i), (V_ACC + %%i + 8)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 (V_ACC + %%i), (V_ACC + %%i + 4)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign %%i 0
-%rep 4
-    C4_V_ADD_F32         (V_ACC + %%i), R_VSRC(V_ACC + %%i), (V_ACC + %%i + 4)
-%assign %%i (%%i + 1)
-%endrep
-    C4_HAZ_DPP
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 0, V_ACC + 0, DPP_ROW_ROR(8), 0xF, 0x3, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 1, V_ACC + 1, V_ACC + 1, DPP_ROW_ROR(8), 0xF, 0x3, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 2, V_ACC + 2, DPP_ROW_ROR(8), 0xF, 0xC, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 1, V_ACC + 3, V_ACC + 3, DPP_ROW_ROR(8), 0xF, 0xC, 0
-    C4_HAZ_DPP
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 0, V_ACC + 0, DPP_ROW_ROR(12), 0xF, 0x5, 0
-    C4_VOP2_DPP          C4_RED_ADD_F32, V_ACC + 0, V_ACC + 1, V_ACC + 1, DPP_ROW_ROR(4),  0xF, 0xA, 0
-    C4_HAZ_DPP
-    C4_V_ADD_F32_DPP     V_ACC, V_ACC, V_ACC, DPP_QUAD_PERM(1,0,3,2)
-    C4_HAZ_DPP
-    C4_V_ADD_F32_DPP     V_ACC, V_ACC, V_ACC, DPP_QUAD_PERM(2,3,0,1)
+    BF16_GEMV_TILE       %1, 4, 1
 %endmacro
 
 %macro STORE_LDS 0
@@ -193,10 +142,10 @@ times (256 - 64) db 0
     C4_V_MOV_B32         (V_ACC + 3), R_IMM(0)
 %assign %%d 0
 %rep 4
-    C4_V_DOT2C_F32_BF16  (V_ACC + 0), R_VSRC(%1 + %%d), (V_X + 0  + %%d)
-    C4_V_DOT2C_F32_BF16  (V_ACC + 1), R_VSRC(%1 + %%d), (V_X + 4  + %%d)
-    C4_V_DOT2C_F32_BF16  (V_ACC + 2), R_VSRC(%1 + %%d), (V_X + 8  + %%d)
-    C4_V_DOT2C_F32_BF16  (V_ACC + 3), R_VSRC(%1 + %%d), (V_X + 12 + %%d)
+    C4_DOT2C_F32_BF16_X  (V_ACC + 0), R_VSRC(%1 + %%d), (V_X + 0  + %%d), 14, 15
+    C4_DOT2C_F32_BF16_X  (V_ACC + 1), R_VSRC(%1 + %%d), (V_X + 4  + %%d), 14, 15
+    C4_DOT2C_F32_BF16_X  (V_ACC + 2), R_VSRC(%1 + %%d), (V_X + 8  + %%d), 14, 15
+    C4_DOT2C_F32_BF16_X  (V_ACC + 3), R_VSRC(%1 + %%d), (V_X + 12 + %%d), 14, 15
 %assign %%d (%%d + 1)
 %endrep
     C4_HAZ_DOT
@@ -229,10 +178,10 @@ times (256 - 64) db 0
 %endmacro
 
 %macro CVT_X_TOK 2
-    C4_V_CVT_PK_BF16_F32 (%1 + 0), R_VSRC(%2 + 0), R_VSRC(%2 + 1)
-    C4_V_CVT_PK_BF16_F32 (%1 + 1), R_VSRC(%2 + 2), R_VSRC(%2 + 3)
-    C4_V_CVT_PK_BF16_F32 (%1 + 2), R_VSRC(%2 + 4), R_VSRC(%2 + 5)
-    C4_V_CVT_PK_BF16_F32 (%1 + 3), R_VSRC(%2 + 6), R_VSRC(%2 + 7)
+    C4_CVT_PK_BF16_F32_X (%1 + 0), R_VSRC(%2 + 0), R_VSRC(%2 + 1), 14, 15
+    C4_CVT_PK_BF16_F32_X (%1 + 1), R_VSRC(%2 + 2), R_VSRC(%2 + 3), 14, 15
+    C4_CVT_PK_BF16_F32_X (%1 + 2), R_VSRC(%2 + 4), R_VSRC(%2 + 5), 14, 15
+    C4_CVT_PK_BF16_F32_X (%1 + 3), R_VSRC(%2 + 6), R_VSRC(%2 + 7), 14, 15
 %endmacro
 
 ; ============================================================================
@@ -385,14 +334,14 @@ times (256 - 64) db 0
   %endif
     COMPUTE_W4           _CUR
   %if _g == (N_GRP - 4)
-    ; Issue 1-row M2 cold load into v12..v15 BEFORE g=11 so it hides behind g=9, g=10, g=11!
+    ; Issue 1-row M2 cold load into v96..v99 BEFORE g=11 so it hides behind g=9, g=10, g=11!
     C4_S_CMP_LT_U32      38, 21
     C4_S_CBRANCH_SCC0    .no_m2_pre
     C4_S_MUL_I32         52, 38, 31
     C4_S_ADD_U32         52, 52, 33
     C4_S_ADD_U32         46, 24, 52
     C4_S_ADDC_U32        47, 25, R_IMM(0)
-    C4_GLOBAL_LOAD_DWORDX4 12, V_LOFF, 46, 0, W_CPOL
+    C4_GLOBAL_LOAD_DWORDX4 V_M2, V_LOFF, 46, 0, W_CPOL
 .no_m2_pre:
   %endif
   %if (_g + 3) < N_GRP
@@ -406,10 +355,10 @@ times (256 - 64) db 0
 %assign _g (_g + 1)
 %endrep
 
-    ; If this WG owns a fused M2 row, v12..v15 is ALREADY READY (0 stall!) -> write L_M2 BEFORE s_barrier!
+    ; If this WG owns a fused M2 row, v96..v99 is ALREADY READY (0 stall!) -> write L_M2 BEFORE s_barrier!
     C4_S_CMP_LT_U32      38, 21
     C4_S_CBRANCH_SCC0    .fast_epi_bar
-    COMPUTE_M2_ROW       12
+    COMPUTE_M2_ROW       V_M2
 .fast_epi_bar:
     C4_S_WAITCNT_LGKMCNT 0
     C4_S_BARRIER

@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gdn_conv_delta_b4.asm - CDNA4 (gfx950)
+; qwen4/kernels/k_gdn_conv_delta_b4.asm - CDNA3 (gfx942)
 ; Fused B=4 verify GDN: Conv1d(k=4)+SiLU (k_conv4_silu_b4) + gated delta rule
 ; (k_delta128_b4_fast) in one dispatch. Same outputs as the two kernels:
 ;   * conv checkpoints st_out[t] (rows 0..2 = last 3 conv inputs, float[3][8192])
@@ -25,7 +25,7 @@
 ;            conv of v (lanes 0..3 of each wave, columns 4w + lane) -> LDS;
 ;            Gram partials over the wave's 32 channels -> LDS. Barrier 1.
 ;   phase 1: per-lane partials of the 8 vectors over its 8 rows, sum over rho
-;            (permlane swaps) -> LDS [c][vec][w]. Barrier 2.
+;            (reduce-scatter) -> LDS [c][vec][w]. Barrier 2.
 ;   phase 2: every lane sums its column over the 4 waves, solves u_t / out_t
 ;            for its column (4 tokens), then S_t = g_t S_{t-1} + k_t u_t and
 ;            the stores. No further synchronization.
@@ -44,6 +44,7 @@
 ; ============================================================================
 bits 64
 %include "c4_extra_attn.inc"
+%include "reduce_scatter.inc"
 %include "pf_runahead.inc"
 %ifdef F32OUT
 %macro C4_GLOBAL_ATOMIC_ADD 6
@@ -388,30 +389,9 @@ times (256 - 64) db 0
     C4_S_MOV_B64         S_EXEC, 94
     C4_HAZ_EXEC_DPP
     ; ---- Gram reduce over the 32 channels (lane bits 5..1), parity = bit 0 ----
-    C4_HAZ_DPP
-%assign _i 0
-%rep 10
-    C4_V_PERMLANE32_SWAP_B32 (G_S + _i), (G_S + _i + 10)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 10
-    C4_V_ADD_F32         (G_S + _i), R_VSRC(G_S + _i), (G_S + _i + 10)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 5
-    C4_V_PERMLANE16_SWAP_B32 (G_S + _i), (G_S + _i + 5)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 5
-    C4_V_ADD_F32         (G_S + _i), R_VSRC(G_S + _i), (G_S + _i + 5)
-%assign _i (_i + 1)
-%endrep
+    ; v176..186 (V_R through V_O+2) are not live until the Gram sums below.
+    QWEN_RS_ADD_F32      32, G_S, 10, 9, V_R
+    QWEN_RS_ADD_F32      16, G_S, 5, 9, V_R
     C4_HAZ_DPP
 %assign _i 0
 %rep 5
@@ -490,30 +470,8 @@ times (256 - 64) db 0
 %assign _j (_j + 1)
 %endrep
     ; sum over rho (lane bits 5, 4): P_V+i (i < 2) = vec i + 2 b4 + 4 b5
-    C4_HAZ_DPP
-%assign _i 0
-%rep 4
-    C4_V_PERMLANE32_SWAP_B32 (P_V + _i), (P_V + _i + 4)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 4
-    C4_V_ADD_F32         (P_V + _i), R_VSRC(P_V + _i), (P_V + _i + 4)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 2
-    C4_V_PERMLANE16_SWAP_B32 (P_V + _i), (P_V + _i + 2)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 2
-    C4_V_ADD_F32         (P_V + _i), R_VSRC(P_V + _i), (P_V + _i + 2)
-%assign _i (_i + 1)
-%endrep
+    QWEN_RS_ADD_F32      32, P_V, 4, 9, V_R
+    QWEN_RS_ADD_F32      16, P_V, 2, 9, V_R
     ; LDS [c][vec][w]: addr = c*144 + vec*16 + w*4, vec = 2*rho + i
     C4_S_MOV_B32_LIT     97, 144
     C4_V_LSHRREV_B32     6, R_IMM(4), 9             ; rho

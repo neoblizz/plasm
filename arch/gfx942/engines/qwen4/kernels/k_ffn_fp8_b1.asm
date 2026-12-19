@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_ffn_fp8_b1.asm - CDNA4 (gfx950) Single-Dispatch 256-WG
+; qwen4/kernels/k_ffn_fp8_b1.asm - CDNA3 (gfx942) Single-Dispatch 256-WG
 ; Mega-Fused B = 1 FP8 MoE + Shared-Expert FFN for Native MTP-3 Drafts!
 ;
 ; Replaces ALL 7 B=1 FP8 FFN dispatches per MTP step (21 dispatches across
@@ -15,7 +15,7 @@
 ;
 ; Resource budget (100% co-resident deadlock-free 256-WG grid barriers):
 ;   block_x = 256 (4 wave64/WG), grid_x = 256 * 256 (65536),
-;   NVGPR = 128, NSGPR = 88, LDS = 1024 B.
+;   NVGPR = 132, NSGPR = 90, LDS = 1024 B.
 ;
 ; Kernarg (136 B, padded to 144 B):
 ;   +0x00 u64 out_moe     f32  [2048]             (ACT_MOE_OUT)
@@ -71,7 +71,7 @@ bits 64
 
 %define LDS_BYTES     1024
 
-CDNA4_KERNEL_DESC 256, 144, LDS_BYTES, 128, 88, 0x80
+CDNA4_KERNEL_DESC 256, 144, LDS_BYTES, 132, 90, 0x80
 times (256 - 64) db 0
 
 ; ----------------------------------------------------------------------------
@@ -137,8 +137,8 @@ times (256 - 64) db 0
     C4_V_MOV_B32         14, R_VSRC(10)
     C4_V_MOV_B32         15, R_VSRC(11)
     C4_HAZ_DPP
-    %1                   14, 10
-    %1                   15, 11
+    %1                   14, 10, 128, 129, 88
+    %1                   15, 11, 128, 129, 88
     C4_HAZ_DPP
     C4_V_CMP_NGT_F32     R_VSRC(10), 14
     C4_HAZ_VALU_SGPR
@@ -330,8 +330,8 @@ times (256 - 64) db 0
     C4_HAZ_VALU_SGPR
     C4_V_CNDMASK_B32     10, R_VSRC(12), 10
     C4_V_CNDMASK_B32     11, R_VSRC(13), 11
-    RW_STEP_PL           C4_V_PERMLANE32_SWAP_B32
-    RW_STEP_PL           C4_V_PERMLANE16_SWAP_B32
+    RW_STEP_PL           C4_PERMLANE32_SWAP_X
+    RW_STEP_PL           C4_PERMLANE16_SWAP_X
     RW_STEP_DPP          8
     RW_STEP_DPP          4
     RW_STEP_DPP          2
@@ -620,10 +620,10 @@ times (256 - 64) db 0
     C4_S_WAITCNT         0, 0
 
     ; Blocks 0 & 1 MFMA (4 MFMAs -> v112..v127)
-    C4_V_MFMA_F32_16X16X128_FP8 112, 32, 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, 64, 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 120, 40, 104, R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 124, 72, 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, 32, 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, 64, 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 120, 40, 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 124, 72, 104, R_IMM(0)
     ; Pre-multiply combined scales while MFMA runs
 %assign _j 0
 %rep 4
@@ -647,10 +647,10 @@ times (256 - 64) db 0
 %endrep
     C4_S_WAITCNT_VMCNT   0
     ; Blocks 2 & 3 MFMA
-    C4_V_MFMA_F32_16X16X128_FP8 112, 48, 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 116, 80, 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 120, 56, 104, R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 124, 88, 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 112, 48, 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 116, 80, 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 120, 56, 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 124, 88, 104, R_IMM(0)
     C4_HAZ_MFMA_F8
 %assign _i 0
 %rep 4
@@ -939,10 +939,10 @@ times (256 - 64) db 0
     C4_S_WAITCNT         0, 0
 
     ; Fire ALL 4 MOE_DN FP8 MFMAs back-to-back (v80..v95)!
-    C4_V_MFMA_F32_16X16X128_FP8 80, 32, 96,  R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 84, 40, 104, R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 88, 48, 112, R_IMM(0)
-    C4_V_MFMA_F32_16X16X128_FP8 92, 56, 120, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 80, 32, 96,  R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 84, 40, 104, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 88, 48, 112, R_IMM(0)
+    C4_MFMA_F32_16X16X128_FP8_X 92, 56, 120, R_IMM(0)
 
     ; OVERLAP Shared Expert Down (2 rows x 8 elems/lane) + scale prep behind MFMA latency!
     C4_S_MOV_B32_LIT     44, 0xFFFF0000

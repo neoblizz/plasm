@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_lmhead_q4_0_b4_r128.asm - CDNA4 (gfx950) Chunked R=128
+; qwen4/kernels/k_lmhead_q4_0_b4_r128.asm - CDNA3 (gfx942) Chunked R=128
 ; Q4_0 x Q8_1 LM Head (B=4 tokens, K=2048) + Fused Local Argmax
 ; (perf pass: deep row prefetch + reduce-scatter row sums).
 ;
@@ -10,9 +10,8 @@
 ;     U (d f32, lo/hi nibbles) first, then refilled at once with group g+3, so
 ;     only the short unpack + issue code is copied per buffer.
 ;   - The 16 per-lane partials P[tok*4 + row] are summed over the 64 lanes by
-;     a reduce-scatter (permlane32 / permlane16 swaps, bank-masked DPP row_ror
-;     8 / 4, quad allreduce): 2 VALU ops per value instead of a full wave sum
-;     per value. Result: lane L holds row (L >> 2) & 3 of token L >> 4.
+;     a reduce-scatter (XOR 32/16 shuffles, bank-masked DPP row_ror 8 / 4,
+;     quad allreduce). Result: lane L holds row (L >> 2) & 3 of token L >> 4.
 ;   - Running argmax per lane (strict '>', rows ascending), then a 4-quad
 ;     (value desc, index asc) DPP reduction per token: first index of the max,
 ;     the same result as the gfx1201 LDS tree. No LDS, no barrier.
@@ -37,6 +36,7 @@
 ; ============================================================================
 bits 64
 %include "cdna3_gfx942.inc"
+%include "reduce_scatter.inc"
 
 %ifdef SMP
 CDNA4_KERNEL_DESC 256, 56, 4096, 168, 68, 0x80
@@ -334,30 +334,9 @@ times (256 - 64) db 0
 %endrep
 
     ; --- reduce-scatter over 64 lanes ---
-    C4_HAZ_DPP
-%assign _i 0
-%rep 8
-    C4_V_PERMLANE32_SWAP_B32 (V_P + _i), (V_P + _i + 8)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 8
-    C4_V_ADD_F32         (V_P + _i), R_VSRC(V_P + _i), (V_P + _i + 8)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 (V_P + _i), (V_P + _i + 4)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 4
-    C4_V_ADD_F32         (V_P + _i), R_VSRC(V_P + _i), (V_P + _i + 4)
-%assign _i (_i + 1)
-%endrep
+    ; The unpacked weights are dead after the last dot, before any refill into V_ULO.
+    QWEN_RS_ADD_F32      32, V_P, 8, 0, V_ULO
+    QWEN_RS_ADD_F32      16, V_P, 4, 0, V_ULO
     C4_HAZ_DPP
     C4_VOP2_DPP          C4_RED_ADD_F32, V_P + 0, V_P + 0, V_P + 0, DPP_ROW_ROR(8), 0xF, 0x3, 0
     C4_VOP2_DPP          C4_RED_ADD_F32, V_P + 1, V_P + 1, V_P + 1, DPP_ROW_ROR(8), 0xF, 0x3, 0

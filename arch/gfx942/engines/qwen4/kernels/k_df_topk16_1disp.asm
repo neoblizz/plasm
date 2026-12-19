@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_df_topk16_1disp.asm - CDNA4 (gfx950) Single-Dispatch Fast
+; qwen4/kernels/k_df_topk16_1disp.asm - CDNA3 (gfx942) Single-Dispatch Fast
 ; Exact Top-16 for DFlash2 (replaces k_df_topk16 + k_df_topk16_merge: 2->1 disp!)
 ;
 ; Algorithm (100% mathematically bit-exact on ALL inputs, zero overflow possible!):
@@ -101,13 +101,9 @@ times (256 - 64) db 0
     PSEL                 V_T, V_T + 1
 %endmacro
 
-%macro PSTEP_SWAP 1
-    C4_V_MOV_B32         V_T,     R_VSRC(V_CV)
-    C4_V_MOV_B32         V_T + 1, R_VSRC(V_CI)
-    C4_HAZ_DPP
-    %1                   V_T,     V_CV
-    %1                   V_T + 1, V_CI
-    C4_HAZ_DPP
+%macro PSTEP_XOR 1
+    C4_XOR_SHUF_X        V_T, V_CV, %1, V_T
+    C4_XOR_SHUF_X        V_T + 1, V_CI, %1, V_T + 1
     PSEL                 V_T, V_T + 1
 %endmacro
 
@@ -118,7 +114,7 @@ times (256 - 64) db 0
     C4_S_LOAD_DWORDX4    12, 0, 0x20                ; pi, row_ctr
     C4_S_LOAD_DWORDX4    16, 0, 0x30                ; n, in_stride, out_stride, res
     C4_V_MOV_B32_LIT     V_NINF, 0xFF800000
-    C4_V_MOV_B32_LIT     V_NIDX, 0xFFFFFFFF
+    C4_V_MOV_B32         V_NIDX, R_NEG(1)
     C4_V_LSHRREV_B32     V_T, R_IMM(6), 0
     C4_HAZ_READLANE
     C4_V_READFIRSTLANE_B32 29, R_VSRC(V_T)          ; s29 = wave_id (0..3)
@@ -261,7 +257,7 @@ times (256 - 64) db 0
     C4_V_MAX_F32         V_M0 + 5, R_VSRC(V_M0 + 2), V_M0 + 3
     C4_V_MAX_F32         V_M0 + 4, R_VSRC(V_M0 + 4), V_M0 + 5  ; lane local max
 
-    C4_S_MOV_B32_LIT     50, 0xFFFFFFFF
+    C4_S_MOV_B32         50, R_NEG(1)
     C4_S_MOV_B32         28, R_IMM(0)
 .thr_loop:
     C4_V_MOV_B32         V_CV, R_VSRC(V_M0 + 4)
@@ -411,7 +407,11 @@ times (256 - 64) db 0
 %rep 8
     C4_V_MOV_B32         V_M0 + _m, R_VSRC(V_NINF)
     C4_V_MOV_B32         V_M1 + _m, R_VSRC(V_NIDX)
+%if _m < 2
+    C4_S_MOV_B32         54, R_IMM(64 * _m)
+%else
     C4_S_MOV_B32_LIT     54, 64 * _m
+%endif
     C4_V_ADD_U32         V_T, 54, 0
     C4_V_CMP_E64         C4_OP_CMP_LT_U32, 30, R_VSRC(V_T), 52
     C4_S_AND_SAVEEXEC_B64 36, 30
@@ -436,8 +436,8 @@ times (256 - 64) db 0
     PSTEP_DPP            DPP_QUAD_PERM(2,3,0,1)
     PSTEP_DPP            DPP_ROW_HALF_MIRROR
     PSTEP_DPP            DPP_ROW_MIRROR
-    PSTEP_SWAP           C4_V_PERMLANE16_SWAP_B32
-    PSTEP_SWAP           C4_V_PERMLANE32_SWAP_B32
+    PSTEP_XOR            16
+    PSTEP_XOR            32
 
     C4_S_AND_SAVEEXEC_B64 36, 46
     C4_GLOBAL_STORE_DWORD V_OADR, V_CV, 40, 0, CPOL_SC1

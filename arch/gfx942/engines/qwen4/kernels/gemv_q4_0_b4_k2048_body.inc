@@ -1,4 +1,6 @@
 ; ============================================================================
+%include "reduce_scatter.inc"
+
 ; qwen4/kernels/gemv_q4_0_b4_k2048_body.inc - one wave64 computes 4 Q4_0 rows
 ; (K = 2048) x 4 tokens of Q8_1 x. The K = 2048 path of k_gemv_q4_0_b4_fast
 ; (same instructions per block and the same reduce-scatter order, so the f32
@@ -144,30 +146,9 @@
 %endrep
 
     ; --- reduce-scatter over 64 lanes (as k_gemv_q4_0_b4_fast) ---
-    C4_HAZ_DPP
-%assign _i 0
-%rep 8
-    C4_V_PERMLANE32_SWAP_B32 (V_P + _i), (V_P + _i + 8)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 8
-    C4_V_ADD_F32         (V_P + _i), R_VSRC(V_P + _i), (V_P + _i + 8)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 (V_P + _i), (V_P + _i + 4)
-%assign _i (_i + 1)
-%endrep
-    C4_HAZ_DPP
-%assign _i 0
-%rep 4
-    C4_V_ADD_F32         (V_P + _i), R_VSRC(V_P + _i), (V_P + _i + 4)
-%assign _i (_i + 1)
-%endrep
+    ; The unpacked weights are dead after the last dot, before any refill into V_QS.
+    QWEN_RS_ADD_F32      32, V_P, 8, V_LANE, V_QS
+    QWEN_RS_ADD_F32      16, V_P, 4, V_LANE, V_QS
     C4_HAZ_DPP
     C4_VOP2_DPP          C4_RED_ADD_F32, V_P + 0, V_P + 0, V_P + 0, DPP_ROW_ROR(8), 0xF, 0x3, 0
     C4_VOP2_DPP          C4_RED_ADD_F32, V_P + 1, V_P + 1, V_P + 1, DPP_ROW_ROR(8), 0xF, 0x3, 0

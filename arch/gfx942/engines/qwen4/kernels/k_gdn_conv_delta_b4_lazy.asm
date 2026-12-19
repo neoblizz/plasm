@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gdn_conv_delta_b4_lazy.asm - CDNA4 (gfx950) [BF16OUT / -DF32OUT]
+; qwen4/kernels/k_gdn_conv_delta_b4_lazy.asm - CDNA3 (gfx942) [BF16OUT / -DF32OUT]
 ; High-speed Deferred-Commit 1-State Native B=4 Fused GDN:
 ;   - Native B=4 port of verified 0-ULP k_gdn_conv_delta_b8_lazy_v2.asm:
 ;     1. Single committed state S_base (2 MiB) in VRAM + tiny 320.5 KiB D_buf
@@ -294,32 +294,8 @@ bits 64
 %endrep
 %assign _k 0
 %rep 4
-    C4_V_MOV_B32         ((%2) + _k), R_VSRC((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_PERMLANE16_SWAP_B32 ((%2) + _k), ((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_ADD_F32         ((%1) + _k), R_VSRC((%2) + _k), ((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_MOV_B32         ((%2) + _k), R_VSRC((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_PERMLANE32_SWAP_B32 ((%2) + _k), ((%1) + _k)
-%assign _k (_k + 1)
-%endrep
-%assign _k 0
-%rep 4
-    C4_V_ADD_F32         ((%1) + _k), R_VSRC((%2) + _k), ((%1) + _k)
+    C4_RED_PL16          C4_RED_ADD_F32, ((%1) + _k), ((%2) + _k)
+    C4_RED_PL32          C4_RED_ADD_F32, ((%1) + _k), ((%2) + _k)
 %assign _k (_k + 1)
 %endrep
 %endmacro
@@ -996,7 +972,7 @@ times (256 - 64) db 0
     PK_MUL_BCAST         (V_OUT + 2*_k), (V_OUT + 2*_k), (40 + _k)
     PF_V_PK_MUL_F32      (V_OUT + 2*_k), R_VSRC(V_OUT + 2*_k), R_VSRC(V_WZ + 2*_k), 3
 %ifndef F32OUT
-    C4_V_CVT_PK_BF16_F32 (V_OUT + _k),   R_VSRC(V_OUT + 2*_k), R_VSRC(V_OUT + 2*_k + 1)
+    C4_CVT_PK_BF16_F32_X (V_OUT + _k),   R_VSRC(V_OUT + 2*_k), R_VSRC(V_OUT + 2*_k + 1), 44, 45
 %endif
 %assign _k (_k + 1)
 %endrep

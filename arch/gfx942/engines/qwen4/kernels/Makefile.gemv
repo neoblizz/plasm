@@ -1,10 +1,12 @@
-# Makefile.gemv - gfx950 qwen4 gemv group (make -f Makefile.gemv [gemv-verify])
+# Makefile.gemv - gfx942 qwen4 gemv group (make -f Makefile.gemv [gemv-verify])
 ROOT := ../../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx942/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 NASM ?= nasm
-OBJDUMP ?= /usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin/llvm-objdump
+LLVM ?= /opt/rocm/llvm/bin
+LLVM_BIN ?= $(LLVM)
+OBJDUMP ?= $(LLVM_BIN)/llvm-objdump
 BUILD := build
-INC := $(ROOT)/toolchain/isa/cdna3_gfx942.inc
+INC := $(ROOT)/toolchain/isa/cdna3_gfx942.inc reduce_scatter.inc
 GEMV_KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k k_gemv_q4_0 \
 	k_gemv_q8_b4 k_gemv_q4_0_b4 k_gemv_q4_0_b6 k_gemv_q8_b6 \
 	k_gemv_q4_0_b4_fast k_gemv_q8_b4_fast k_gemv_q8_b4_k256 k_gemv_q8_b4_k8192 k_gemv_q5k_sk k_gemv_q4_0_b4_lx \
@@ -16,6 +18,8 @@ GEMV_BINS := $(patsubst %,$(BUILD)/%.bin,$(GEMV_KERNELS))
 .PHONY: gemv gemv-verify
 gemv: $(GEMV_BINS)
 
+$(BUILD)/k_shexp_gu_swiglu_b4.bin: pf_runahead.inc
+
 $(GEMV_BINS): $(BUILD)/%.bin: %.asm $(INC)
 	@mkdir -p $(BUILD)
 	$(NASM) $(NASM_INC) -f bin -Wall -Werror -o $@ $<
@@ -23,7 +27,8 @@ $(GEMV_BINS): $(BUILD)/%.bin: %.asm $(INC)
 gemv-verify: $(GEMV_BINS)
 	@for k in $(GEMV_KERNELS); do \
 		printf "%-24s %6d B  " $$k $$(stat -c %s $(BUILD)/$$k.bin); \
-		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx942 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		report=$$(python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx942 --objdump "$(OBJDUMP)" --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
+		printf '%s\n' "$$report" | tail -n 1; \
 	done
 
 $(BUILD)/k_shexp_gu_swiglu_b4.bin $(BUILD)/k_gemv_q4_0_b4_dual.bin: gemv_q4_0_b4_k2048_body.inc q8_1_wave64_misc.inc
