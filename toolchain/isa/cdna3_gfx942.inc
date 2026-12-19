@@ -1,10 +1,18 @@
 ; ============================================================================
-; toolchain/isa/cdna4_gfx950.inc - Pure NASM AMD CDNA4 (gfx950, MI350X/MI355X) ISA
+; toolchain/isa/cdna3_gfx942.inc - Pure NASM AMD CDNA3 (gfx942, MI300X) ISA
 ;
-; Hand-assembled GFX9.5 (wave64) instruction encoders and the 64-byte HSA
-; kernel_descriptor_t builder. Every macro has a test line in
-; toolchain/isa/tests/cdna4_gfx950_tests.asm; `python3 toolchain/verify/cdna4_verify.py`
-; compares the NASM bytes with `llvm-mc -mcpu=gfx950 -show-encoding`.
+; C4_ and CDNA4_KERNEL_DESC retain the wave64 kernel API, not the gfx950 ISA.
+; Check shared and target-specific encodings with cdna4_verify.py --mcpu gfx942
+; --inc toolchain/isa/cdna3_gfx942.inc [--tests toolchain/isa/tests/cdna3_gfx942_tests.asm].
+; Lane ops: C4_DS_{SWIZZLE,PERMUTE,BPERMUTE}_B32, C4_V_MBCNT_{LO,HI}_U32_B32.
+; Portable: C4_XOR_SHUF_X, C4_PERMLANE{16,32}_SWAP_X, C4_RED_PL{16,32}.
+; Matrix: C4_V_MFMA_F32_{16X16X16,32X32X8}_{BF16,F16},
+; C4_V_MFMA_F32_{16X16X32,32X32X16}_{BF8,FP8}_{BF8,FP8},
+; C4_V_MFMA_I32_16X16X32_I8, C4_V_ACCVGPR_{READ,WRITE,MOV}_B32.
+; Split K: C4_MFMA_F32_16X16X32_BF16_X, C4_MFMA_F32_16X16X128_FP8_X.
+; BF16: C4_CVT_PK_BF16_F32_X (RNE), C4_DOT2C_F32_BF16_X (two FMAs).
+; Packed: C4_V_PK_{FMA,MUL,ADD}_F32, C4_V_CVT_{PK_FP8_F32,F32_FP8} (FNUZ).
+; LDS DMA: C4_GLOBAL_LOAD_LDS_DWORD (set M0 and observe its hazard first).
 ;
 ; GFX9 encodings differ from the gfx1201 (GFX12) ones in rdna4_gfx12.inc:
 ;   * wave64 only: EXEC and VCC are 64-bit SGPR pairs.
@@ -46,6 +54,7 @@
 %define R_FN4           247
 %define R_INV2PI        248
 %define R_VSRC(v)       (256 + (v))     ; VGPR as 9-bit VOP src operand
+%define R_ASRC(a)       (512 + R_VSRC(a)) ; native MFMA only: AGPR, bit 9 selects bank
 
 ; --- Cache policy bits for GLOBAL / FLAT (gfx940+) ---
 ; Encoding positions: sc0 = bit 16, nt = bit 17, sc1 = bit 25 (dword 0).
@@ -56,7 +65,7 @@
 %define C4_CPOL_BITS(c) ((((c) & 1) << 16) | ((((c) >> 1) & 1) << 17) | ((((c) >> 2) & 1) << 25))
 
 ; ============================================================================
-; 64-byte HSA kernel_descriptor_t (gfx950 / wave64, code object v5 layout)
+; 64-byte HSA kernel_descriptor_t (gfx942 / wave64, code object v5 layout)
 ; CDNA4_KERNEL_DESC entry_off, kernarg_sz, lds_bytes, vgprs, sgprs, rsrc2_extra [, agprs]
 ;   entry_off   : descriptor -> code byte offset (256: COMPUTE_PGM is 256 B aligned)
 ;   kernarg_sz  : kernel argument bytes
@@ -74,6 +83,9 @@
 ; kernel_code_properties: kernarg_segment_ptr only (s[0:1]); wave64.
 ; ============================================================================
 %macro CDNA4_KERNEL_DESC 6-7 0
+%if (%3) < 0 || (%3) > 65536
+%error "CDNA4_KERNEL_DESC: gfx942 requires 0..65536 bytes LDS per workgroup"
+%endif
 %assign %%acc   (((%4) + 3) & ~3)
 %if %%acc < 4
 %assign %%acc 4
@@ -323,6 +335,9 @@
 ; VOP2 (op << 25 | vdst << 17 | vsrc1 << 9 | src0)
 ; ============================================================================
 %macro C4_VOP2 4                        ; op, vdst, src0, vsrc1 (VGPR index)
+%if (%1) == 0x16
+%error "gfx942 has no v_dot2c_f32_bf16; use C4_DOT2C_F32_BF16_X"
+%endif
     dd ((((%1) & 0x3F) << 25) | (((%2) & 0xFF) << 17) | (((%4) & 0xFF) << 9) | ((%3) & 0x1FF))
 %endmacro
 %macro C4_V_LSHLREV_B32 3               ; vdst, src0 (shift), vsrc1
@@ -456,6 +471,15 @@
 %macro C4_GLOBAL_LOAD_USHORT 5
     C4_GLOBAL 0x12, %1, %2, 0, %3, %4, %5
 %endmacro
+; DMA one dword per lane into LDS. Caller sets M0 (wave LDS byte base),
+; leaves one wait state after writing M0 and waits vmcnt(0) before use.
+; As for GLOBAL loads, saddr=127 uses a VGPR pair for the full address.
+%macro C4_GLOBAL_LOAD_LDS_DWORD 4       ; vaddr, saddr, offset, cpol
+%if (%3) < -4096 || (%3) > 4095
+%error "C4_GLOBAL_LOAD_LDS_DWORD: offset must fit signed 13 bits"
+%endif
+    C4_GLOBAL 0x2A, 0, %1, 0, %2, %3, %4
+%endmacro
 
 ; ============================================================================
 ; DS (GFX9, 64-bit): dw0 = 0xD8000000 | op << 17 | offset[15:0]
@@ -470,6 +494,12 @@
 %endmacro
 %macro C4_DS_READ_B32 3                 ; vdst, addr, offset
     C4_DS 0x36, %1, %2, 0, 0, %3
+%endmacro
+%macro C4_DS_SWIZZLE_B32 3              ; vdst, vsrc, offset (swizzle control)
+    C4_DS 0x3D, %1, %2, 0, 0, %3
+%endmacro
+%macro C4_DS_PERMUTE_B32 3              ; vdst, addr (lane*4), data
+    C4_DS 0x3E, %1, %2, %3, 0, 0
 %endmacro
 %macro C4_DS_BPERMUTE_B32 3             ; vdst, addr (lane*4), data
     C4_DS 0x3F, %1, %2, %3, 0, 0
@@ -555,6 +585,12 @@
 %macro C4_V_READLANE_B32 3              ; sdst, vsrc (VGPR index), lane (SGPR or inline const)
     C4_VOP3 0x289, %1, R_VSRC(%2), %3, 0
 %endmacro
+%macro C4_V_MBCNT_LO_U32_B32 3          ; vdst, src0 (mask), src1 (add)
+    C4_VOP3 0x28C, %1, %2, %3, 0
+%endmacro
+%macro C4_V_MBCNT_HI_U32_B32 3
+    C4_VOP3 0x28D, %1, %2, %3, 0
+%endmacro
 ; VOPC as VOP3 (e64): result to any SGPR pair. op = the VOPC opcode (C4_V_CMP_* table)
 %macro C4_V_CMP_E64 4                   ; vopc_op, sdst pair, src0, src1
     C4_VOP3 (%1), %2, %3, %4, 0
@@ -579,14 +615,202 @@
     dd (0x18000000 | (((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
 %endmacro
 
-; v_permlane16_swap / v_permlane32_swap (gfx950 VOP1): exchange lanes between
-; vdst and vsrc: 16_swap: odd rows of vdst <-> even rows of vsrc;
-; 32_swap: upper 32 lanes of vdst <-> lower 32 lanes of vsrc.
-%macro C4_V_PERMLANE16_SWAP_B32 2       ; vdst, vsrc (VGPR indices)
-    C4_VOP1 0x59, %1, R_VSRC(%2)
+; VOP3P packed FP32: bare vdst pair, 9-bit sources, optional op_sel_hi.
+; Bit i clear broadcasts the low word of source i to the high result.
+%macro C4_VOP3P 6                       ; op, vdst, src0, src1, src2, op_sel_hi
+    dd (0xD3800000 | (((%1) & 0x7F) << 16) | ((((%6) >> 2) & 1) << 14) | ((%2) & 0xFF))
+    dd ((((%6) & 3) << 27) | (((%5) & 0x1FF) << 18) | (((%4) & 0x1FF) << 9) | ((%3) & 0x1FF))
+%endmacro
+%macro C4_V_PK_FMA_F32 4-5 7
+    C4_VOP3P 0x30, %1, %2, %3, %4, %5
+%endmacro
+%macro C4_V_PK_MUL_F32 3-4 3
+    C4_VOP3P 0x31, %1, %2, %3, 0, ((%4) | 4)
+%endmacro
+%macro C4_V_PK_ADD_F32 3-4 3
+    C4_VOP3P 0x32, %1, %2, %3, 0, ((%4) | 4)
+%endmacro
+
+; FP8 means E4M3FNUZ on gfx942. Pack into bytes 0:1 or 2:3, preserving
+; the other pair. Unpack reads the low byte of its 9-bit source.
+%macro C4_V_CVT_PK_FP8_F32 4            ; vdst, src0, src1, hi
+    dd (0xD2A20000 | (((%4) & 1) << 14) | ((%1) & 0xFF))
+    dd ((((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+%macro C4_V_CVT_F32_FP8 2               ; vdst, src0
+    C4_VOP1 0x54, %1, %2
+%endmacro
+
+; Accumulator transfers. Bare AGPR/VGPR indices, except WRITE's 9-bit src0.
+%macro C4_V_ACCVGPR_READ_B32 2          ; vdst, asrc
+    C4_VOP3P 0x58, %1, R_VSRC(%2), 0, 0, 7
+%endmacro
+%macro C4_V_ACCVGPR_WRITE_B32 2         ; adst, src0
+    C4_VOP3P 0x59, %1, %2, 0, 0, 7
+%endmacro
+%macro C4_V_ACCVGPR_MOV_B32 2           ; adst, asrc
+    C4_VOP1 0x52, %1, R_VSRC(%2)
+%endmacro
+
+; Native MAI: D (bare VGPR), A/B/C (9-bit fields). R_ASRC(a) selects
+; AGPRs on any operand, with D and register C always in the same bank.
+; Raw encoders do not insert waits. See arch/gfx942/PORTING.md.
+%macro C4_MFMA 5                        ; opcode byte, D, A, B, C
+%if (%5) >= 256 && (((%2) ^ (%5)) & 0x200)
+%error "C4_MFMA: D and C must use the same register bank"
+%endif
+    dd (0xD3000000 | ((%1) << 16) | (((%2) & 0x200) << 6) | ((%2) & 0xFF))
+    dd ((((%4) & 0x200) << 19) | (((%3) & 0x200) << 18) | (((%5) & 0x1FF) << 18) | (((%4) & 0x1FF) << 9) | ((%3) & 0x1FF))
+%endmacro
+%define C4_V_MFMA_F32_16X16X16_BF16     C4_MFMA 0xE1,
+%define C4_V_MFMA_F32_32X32X8_BF16      C4_MFMA 0xE0,
+%define C4_V_MFMA_F32_16X16X16_F16      C4_MFMA 0xCD,
+%define C4_V_MFMA_F32_32X32X8_F16       C4_MFMA 0xCC,
+%define C4_V_MFMA_I32_16X16X32_I8       C4_MFMA 0xD7,
+%define C4_V_MFMA_F32_16X16X32_BF8_BF8  C4_MFMA 0xF0,
+%define C4_V_MFMA_F32_16X16X32_BF8_FP8  C4_MFMA 0xF1,
+%define C4_V_MFMA_F32_16X16X32_FP8_BF8  C4_MFMA 0xF2,
+%define C4_V_MFMA_F32_16X16X32_FP8_FP8  C4_MFMA 0xF3,
+%define C4_V_MFMA_F32_32X32X16_BF8_BF8  C4_MFMA 0xF4,
+%define C4_V_MFMA_F32_32X32X16_BF8_FP8  C4_MFMA 0xF5,
+%define C4_V_MFMA_F32_32X32X16_FP8_BF8  C4_MFMA 0xF6,
+%define C4_V_MFMA_F32_32X32X16_FP8_FP8  C4_MFMA 0xF7,
+
+; Split K into pairs of VGPRs with the same K permutation for A and B.
+; Full EXEC, only D[0:3] written. Inputs must be ready from memory or prior
+; matrix ops. LLVM GCNHazardRecognizer.cpp:3516-3535,3610-3621,3750-3757:
+; 2 states for preceding VALU inputs, 0 for same-op full C forwarding and
+; 4 passes + 3 states before consuming/overwriting D (SISchedule.td:297-298).
+%macro C4_SPLIT_MFMA 5                  ; D, A, B (indices), C (9-bit), A/B width
+%if ((%1) | (%2) | (%3)) & 1 || (%1) < 0 || (%1) > 252 || (%2) < 0 || (%3) < 0 || (%2)+(%5) > 256 || (%3)+(%5) > 256
+%error "C4_SPLIT_MFMA: D/A/B must be even, in-range VGPR tuples"
+%endif
+%if ((%1) < (%2)+(%5) && (%2) < (%1)+4) || ((%1) < (%3)+(%5) && (%3) < (%1)+4)
+%error "C4_SPLIT_MFMA: D must not overlap A/B"
+%endif
+%if (%4) >= 256 && (((%4) & 1) || (%4) > R_VSRC(252))
+%error "C4_SPLIT_MFMA: register C must be an even VGPR tuple"
+%endif
+    C4_S_NOP 1
+%assign %%slice 0
+%assign %%acc (%4)
+%rep (%5)/2
+%if (%5) == 4
+    C4_V_MFMA_F32_16X16X16_BF16    %1, R_VSRC((%2)+%%slice), R_VSRC((%3)+%%slice), %%acc
+%else
+    C4_V_MFMA_F32_16X16X32_FP8_FP8 %1, R_VSRC((%2)+%%slice), R_VSRC((%3)+%%slice), %%acc
+%endif
+%assign %%slice %%slice+2
+%assign %%acc R_VSRC(%1)
+%endrep
+    C4_S_NOP 6
+%endmacro
+%macro C4_MFMA_F32_16X16X32_BF16_X 4   ; D, R_VSRC(A), R_VSRC(B), C
+    C4_SPLIT_MFMA %1, (%2)-256, (%3)-256, %4, 4
+%endmacro
+%macro C4_MFMA_F32_16X16X128_FP8_X 4   ; D, A, B, C (FNUZ inputs)
+    C4_SPLIT_MFMA %1, %2, %3, %4, 8
+%endmacro
+
+; Both BF16 macros write only D, T0 and T1. No EXEC/VCC/SCC changes or
+; internal wait states (ordinary VALU dependencies). Caller waits for loads,
+; MFMA and transcendental inputs and observes normal VALU output hazards.
+%macro C4_BF16_CHECK 5                 ; D, src0, src1 (9-bit), T0, T1
+%if (%1) < 0 || (%1) > 255 || (%4) < 0 || (%4) > 255 || (%5) < 0 || (%5) > 255
+%error "BF16: D/T0/T1 must be VGPR indices"
+%endif
+%if (%4) == (%5) || (%1) == (%4) || (%1) == (%5) || (%2) == R_VSRC(%4) || (%2) == R_VSRC(%5) || (%3) == R_VSRC(%4) || (%3) == R_VSRC(%5)
+%error "BF16: two distinct scratch VGPRs required, not overlapping D or sources"
+%endif
+%endmacro
+
+; Upper 16 bits of T = BF16 RNE. Bias = 0x7fff + least retained bit.
+; Signed (infinity - abs(bits)) is negative only for NaNs. Select their
+; original sign/payload and force the quiet bit, even for e.g. 0x7f800001.
+%macro C4_BF16_RNE_HI 3               ; T, src (9-bit), scratch
+    C4_V_BFE_U32     %1, %2, R_IMM(16), R_IMM(1)
+    C4_V_ADD_U32     %1, S_LIT32, %1
+    dd 0x7FFF
+    C4_V_ADD_U32     %1, %2, %1
+    C4_V_BFE_U32     %3, %2, R_IMM(0), R_IMM(31)
+    C4_V_SUB_U32     %3, S_LIT32, %3
+    dd 0x7F800000
+    C4_V_ASHRREV_I32 %3, R_IMM(31), %3
+    C4_VOP3 0x1CA, %1, R_VSRC(%3), %2, R_VSRC(%1) ; v_bfi_b32
+    C4_V_AND_B32     %3, S_LIT32, %3
+    dd 0x00400000
+    C4_V_OR_B32      %1, R_VSRC(%3), %1
+%endmacro
+
+; D = bf16(src0) | bf16(src1)<<16. Convert an aliased source first so D
+; can be borrowed as scratch on the second conversion. Same inputs need one.
+%macro C4_CVT_PK_BF16_F32_X 5          ; D, src0, src1, T0, T1
+    C4_BF16_CHECK %1, %2, %3, %4, %5
+%if (%2) == (%3)
+    C4_BF16_RNE_HI %4, %2, %5
+    C4_V_MOV_B32_LIT %1, 0x03020302
+    C4_V_PERM_B32 %1, R_VSRC(%4), R_VSRC(%4), R_VSRC(%1)
+%else
+%if (%3) == R_VSRC(%1)
+    C4_BF16_RNE_HI %5, %3, %4
+    C4_BF16_RNE_HI %4, %2, %1
+%else
+    C4_BF16_RNE_HI %4, %2, %5
+    C4_BF16_RNE_HI %5, %3, %1
+%endif
+    C4_V_MOV_B32_LIT %1, 0x07060302
+    C4_V_PERM_B32 %1, R_VSRC(%5), R_VSRC(%4), R_VSRC(%1)
+%endif
+%endmacro
+
+; D = fma(A.hi, B.hi, fma(A.lo, B.lo, D)). The low FMA rounds to FP32.
+; Retain D until both high halves have been read, even when D aliases A/B.
+%macro C4_DOT2C_F32_BF16_X 5           ; D, src0 (9-bit), vsrc1, T0, T1
+    C4_BF16_CHECK %1, %2, R_VSRC(%3), %4, %5
+%if (%2) < 256
+    C4_VOP3 0x112, %4, R_IMM(16), %2, 0 ; v_lshlrev_b32_e64
+%else
+    C4_V_LSHLREV_B32 %4, R_IMM(16), (%2)-256
+%endif
+    C4_V_LSHLREV_B32 %5, R_IMM(16), %3
+    C4_V_FMA_F32 %5, R_VSRC(%4), R_VSRC(%5), R_VSRC(%1)
+%if (%2) < 256
+    C4_V_MOV_B32 %4, %2
+    C4_V_AND_B32 %4, S_LIT32, %4
+%else
+    C4_V_AND_B32 %4, S_LIT32, (%2)-256
+%endif
+    dd 0xFFFF0000
+    C4_V_AND_B32 %1, S_LIT32, %3
+    dd 0xFFFF0000
+    C4_V_FMA_F32 %1, R_VSRC(%4), R_VSRC(%1), R_VSRC(%5)
+%endmacro
+
+; Unsupported gfx950 encoders. Keep the guards here so kernel-local fallbacks
+; and the qwen4 extension includes all see the same diagnostics.
+%macro C4_V_PERMLANE16_SWAP_B32 2
+%error "gfx942: use C4_PERMLANE16_SWAP_X or C4_RED_PL16"
 %endmacro
 %macro C4_V_PERMLANE32_SWAP_B32 2
-    C4_VOP1 0x5A, %1, R_VSRC(%2)
+%error "gfx942: use C4_PERMLANE32_SWAP_X or C4_RED_PL32"
+%endmacro
+%macro C4_V_DOT2C_F32_BF16 3
+%error "gfx942: use C4_DOT2C_F32_BF16_X"
+%endmacro
+%macro C4_V_CVT_PK_BF16_F32 3
+%error "gfx942: use C4_CVT_PK_BF16_F32_X"
+%endmacro
+%macro C4_V_MFMA_F32_16X16X32_BF16 4
+%error "gfx942: use C4_MFMA_F32_16X16X32_BF16_X"
+%endmacro
+%macro C4_V_MFMA_F32_16X16X128_FP8 4
+%error "gfx942: use C4_MFMA_F32_16X16X128_FP8_X with FNUZ inputs"
+%endmacro
+; Single-line aliases also intercept private multi-line encoders of this DMA.
+%define GLOBAL_LOAD_LDS_DWORDX4 C4_GLOBAL_LOAD_LDS_DWORDX4
+%define GLD_LDS_X4 C4_GLOBAL_LOAD_LDS_DWORDX4
+%macro C4_GLOBAL_LOAD_LDS_DWORDX4 2-4
+%error "gfx942: retile for C4_GLOBAL_LOAD_LDS_DWORD or use VGPR loads + LDS stores"
 %endmacro
 
 ; SOP2 extras
@@ -686,20 +910,75 @@
 %endmacro
 
 ; ============================================================================
-; wave64 reductions (replace the gfx1201 row_xmask + ds_bpermute pattern).
+; Cross-lane exchange. Full EXEC; inputs and scratch must be ready (including
+; MFMA/VMEM hazards). No LDS allocation, EXEC, VCC or SCC changes. All DS
+; results are waited for internally. Usual DPP/readlane waits on VALU outputs.
+; ============================================================================
+%define C4_SWIZZLE_XOR(m) (0x1F | ((m) << 10))   ; AND=31, OR=0, XOR=m
+%macro C4_XOR_ADDR 2                    ; vT = (wave lane ^ m) * 4
+    C4_V_MBCNT_LO_U32_B32 %1, R_NEG(1), R_IMM(0)
+    C4_V_MBCNT_HI_U32_B32 %1, R_NEG(1), R_VSRC(%1)
+    C4_V_XOR_B32          %1, R_IMM(%2), %1
+    C4_V_LSHLREV_B32      %1, R_IMM(2), %1
+%endmacro
+; vD[lane] = vS[lane ^ m]. vD may equal vS; vT clobbered only for m >= 32.
+%macro C4_XOR_SHUF_X 4                  ; vD, vS, m, vT
+%if (%3) < 1 || (%3) > 63
+%error "C4_XOR_SHUF_X: m must be 1..63"
+%elif (%3) < 32
+    C4_DS_SWIZZLE_B32 %1, %2, C4_SWIZZLE_XOR(%3)
+%else
+%if (%4) == (%2)
+%error "C4_XOR_SHUF_X: vT must not alias vS"
+%endif
+    C4_XOR_ADDR %4, %3
+    C4_DS_BPERMUTE_B32 %1, %4, %2
+%endif
+    C4_S_WAITCNT_LGKMCNT 0
+%endmacro
+
+; Exchange odd groups of A with even groups of B (group width 16 or 32).
+; Writes A, B, vT0, vT1 and s[M:M+1] only. Gather both partners before
+; replacing either input; the second bpermute can overwrite its own address.
+%macro C4_PERMLANE_SWAP_X 6             ; vA, vB, vT0, vT1, sM, width
+%if ((%5) & 1) || (%5) < 0 || (%5) > 100
+%error "C4_PERMLANE_SWAP_X: sM must be an even scratch SGPR pair base"
+%endif
+%if (%1) == (%2) || (%1) == (%3) || (%1) == (%4) || (%2) == (%3) || (%2) == (%4) || (%3) == (%4)
+%error "C4_PERMLANE_SWAP_X: A, B, T0 and T1 must be distinct VGPRs"
+%endif
+%if (%6) == 16
+    C4_DS_SWIZZLE_B32  %3, %2, C4_SWIZZLE_XOR(16)
+    C4_DS_SWIZZLE_B32  %4, %1, C4_SWIZZLE_XOR(16)
+    C4_S_MOV_B32_LIT   %5, 0xFFFF0000
+    C4_S_MOV_B32       (%5)+1, %5
+%else
+    C4_XOR_ADDR        %4, 32
+    C4_DS_BPERMUTE_B32 %3, %4, %2
+    C4_DS_BPERMUTE_B32 %4, %4, %1
+    C4_S_MOV_B32       %5, R_IMM(0)
+    C4_S_MOV_B32       (%5)+1, R_NEG(1)
+%endif
+    C4_S_WAITCNT_LGKMCNT 0
+    C4_V_CNDMASK_B32_E64 %1, R_VSRC(%1), R_VSRC(%3), %5
+    C4_V_CNDMASK_B32_E64 %2, R_VSRC(%4), R_VSRC(%2), %5
+%endmacro
+%macro C4_PERMLANE16_SWAP_X 5
+    C4_PERMLANE_SWAP_X %1, %2, %3, %4, %5, 16
+%endmacro
+%macro C4_PERMLANE32_SWAP_X 5
+    C4_PERMLANE_SWAP_X %1, %2, %3, %4, %5, 32
+%endmacro
+
+; ============================================================================
+; Wave64 reductions.
 ; %1 = VOP2 opcode (C4_RED_ADD_F32 / C4_RED_MAX_F32 / C4_RED_MIN_F32 /
 ; C4_RED_ADD_U32), %2 = value VGPR (in/out), %3 = temp VGPR (clobbered).
-; The result is in every lane of the group. EXEC must be all-ones for the
-; lanes of the group (DPP reads of disabled lanes give the lane's own value,
-; bound_ctrl = 0).
+; Full EXEC required. The result is in every lane of the group. Wait for
+; memory/MFMA inputs and EXEC -> DPP before entry. DPP and DS waits inside.
 ;   C4_ROW16_RED   : 16-lane rows        (lanes 16r .. 16r+15)
 ;   C4_HALF32_RED  : 32-lane halves      (lanes 0..31, 32..63)
 ;   C4_WAVE64_RED  : all 64 lanes
-; permlane16_swap: odd rows of vdst <-> even rows of vsrc; with tmp = v:
-;   tmp = (v0,v0,v2,v2), v = (v1,v1,v3,v3) -> v op tmp = row pairs.
-; permlane32_swap: upper half of vdst <-> lower half of vsrc.
-; Hazards: C4_HAZ_DPP before each DPP / permlane that reads a VALU result,
-; and after the permlane before the VALU that reads its outputs.
 ; ============================================================================
 %define C4_RED_ADD_F32  0x01
 %define C4_RED_MIN_F32  0x0A
@@ -715,19 +994,22 @@
     C4_HAZ_DPP
     C4_VOP2_DPP %1, %2, %2, %2, DPP_ROW_MIRROR, 0xF, 0xF, 0
 %endmacro
+; gfx950's swap of tmp=v with v always presents (low, high) as (src0, src1).
+; Do not reverse that order in half the lanes: NaN payloads can differ. The
+; two identity DPP operations update disjoint rows without borrowing SGPRs.
+%macro C4_RED_PAIR 4                    ; op, v, tmp = partner, low row mask
+    C4_HAZ_DPP
+    C4_VOP2_DPP %1, %2, %2, %3, DPP_QUAD_PERM(0,1,2,3), %4, 0xF, 0
+    C4_HAZ_DPP
+    C4_VOP2_DPP %1, %2, %3, %2, DPP_QUAD_PERM(0,1,2,3), (0xF ^ (%4)), 0xF, 0
+%endmacro
 %macro C4_RED_PL16 3                    ; rows (0,1) and (2,3) combined
-    C4_V_MOV_B32 %3, R_VSRC(%2)
-    C4_HAZ_DPP
-    C4_V_PERMLANE16_SWAP_B32 %3, %2
-    C4_HAZ_DPP
-    C4_VOP2 %1, %2, R_VSRC(%3), %2
+    C4_XOR_SHUF_X %3, %2, 16, %3
+    C4_RED_PAIR %1, %2, %3, 0x5
 %endmacro
 %macro C4_RED_PL32 3                    ; halves combined
-    C4_V_MOV_B32 %3, R_VSRC(%2)
-    C4_HAZ_DPP
-    C4_V_PERMLANE32_SWAP_B32 %3, %2
-    C4_HAZ_DPP
-    C4_VOP2 %1, %2, R_VSRC(%3), %2
+    C4_XOR_SHUF_X %3, %2, 32, %3
+    C4_RED_PAIR %1, %2, %3, 0x3
 %endmacro
 %macro C4_HALF32_RED 3
     C4_ROW16_RED %1, %2, %3
@@ -748,8 +1030,14 @@
 %macro C4_HALF32_SUM_F32 2
     C4_HALF32_RED C4_RED_ADD_F32, %1, %2
 %endmacro
+%macro C4_HALF32_MAX_F32 2
+    C4_HALF32_RED C4_RED_MAX_F32, %1, %2
+%endmacro
 %macro C4_ROW16_SUM_F32 2
     C4_ROW16_RED C4_RED_ADD_F32, %1, %2
+%endmacro
+%macro C4_ROW16_MAX_F32 2
+    C4_ROW16_RED C4_RED_MAX_F32, %1, %2
 %endmacro
 
 ; ============================================================================
